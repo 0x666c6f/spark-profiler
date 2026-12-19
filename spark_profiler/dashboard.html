@@ -1,0 +1,162 @@
+<!doctype html><meta charset="utf-8"><meta name="viewport" content="width=device-width">
+<title>Spark profiler · GB10</title>
+<style>
+*{box-sizing:border-box}body{background:#0b111a;color:#cbd9ed;font:14px/1.6 system-ui;margin:4vw auto;padding:0 4vw;max-width:1550px}
+header{letter-spacing:3px;color:#67ebc6}h1,h2,b{color:white}h2{font-size:18px;margin-top:32px}
+button,article,.scroll{background:#141f30;border:1px solid #293953;color:inherit;border-radius:9px}
+button{cursor:pointer;padding:10px;margin:3px}button:hover,.on{background:#6fe6c8;color:#091929}
+.grid{display:grid;grid-template-columns:repeat(auto-fit,minmax(230px,1fr));gap:12px}
+article{padding:18px}b{font:600 26px monospace;display:block;margin-top:8px}
+.scroll{overflow:auto;max-height:520px}table{border-collapse:collapse;width:100%;font:13px monospace}
+td,th{padding:10px;border-bottom:1px solid #263755;text-align:right;max-width:430px;overflow-wrap:anywhere}
+td:first-child,th:first-child{text-align:left}th{position:sticky;top:0;background:#243451;cursor:pointer}
+tr:hover{background:#20324a}details{max-width:400px}summary{cursor:pointer}
+i{display:block;background:#67ebc6;height:9px;margin:3px 0;border-radius:3px}
+.bar{display:grid;grid-template-columns: minmax(140px,26%) 1fr 130px;gap:12px;align-items:center;margin:8px 0;overflow-wrap:anywhere}
+.stack{display:flex;height:25px;border-radius:6px;overflow:hidden}input{accent-color:#67ebc6}input[type=range]{width:50%}
+output{display:block;font:16px monospace;margin:14px 0}p{color:#a7bbd7}pre{white-space:pre-wrap}
+.findings{display:grid;grid-template-columns:repeat(auto-fit,minmax(min(100%,410px),1fr));gap:16px;margin-top:20px}.findings article{min-width:0;overflow-wrap:anywhere}.findings h2{margin:12px 0 4px}.pill{display:inline-block;border-radius:20px;background:#24344a;padding:3px 9px;margin:2px}.high,.DETECTED{color:#ffad90}.MITIGATED,summary{color:#67ebc6}summary{cursor:pointer}
+</style>
+<header>SPARK PROFILER &nbsp; / &nbsp; GB10 · SM121</header>
+<h1>Inference analysis</h1><nav></nav><main></main>
+<script>
+const {live,prefill,detectors:findings,trace:t,weights:w,startup:s,memory:m}=__REPORT__, c=t.cpu, lab=w.comparison;
+const main=document.querySelector('main'),nav=document.querySelector('nav');
+const fmt=x=>typeof x==='number'?Number(x.toFixed(6)).toLocaleString('en-US',{maximumFractionDigits:6}):x??'—';
+const esc=x=>String(x).replaceAll('&','&amp;').replaceAll('<','&lt;').replaceAll('>','&gt;');
+const add=h=>main.insertAdjacentHTML('beforeend',h), title=x=>add('<h2>'+esc(x)+'</h2>');
+function cell(v){
+ let x=esc(fmt(typeof v==='object'&&v?JSON.stringify(v):v));
+ return x.length>95?'<details><summary>'+x.slice(0,90)+'…</summary>'+x+'</details>':x
+}
+function table(rows){
+ if(!rows.length)return add('<p>No data</p>');
+ const keys=[...new Set(rows.flatMap(Object.keys))],data=[...rows];
+ add('<div class=scroll><table><thead><tr>'+keys.map(k=>'<th>'+esc(k.replaceAll('_',' '))+'</th>').join('')+'</tr></thead><tbody></tbody></table></div>');
+ const box=main.lastElementChild;
+ const draw=()=>box.querySelector('tbody').innerHTML=data.map(r=>'<tr>'+keys.map(k=>'<td>'+cell(r[k])+'</td>').join('')+'</tr>').join('');
+ box.querySelectorAll('th').forEach((el,i)=>{let dir=1;el.onclick=()=>{
+ const k=keys[i];dir*=-1;data.sort((a,b)=>dir*(typeof a[k]==='number'?a[k]-b[k]:String(a[k]).localeCompare(b[k])));draw()}});
+ draw()
+}
+function entries(obj){return Object.entries(obj).map(([name,value])=>({name,...value}))}
+function bars(rows,target=main){
+ const max=Math.max(...rows.map(r=>r[1]+(r[3]||0)),.000001);
+ for(const [name,v,u,off=0] of rows)target.insertAdjacentHTML('beforeend','<div class=bar><span>'+cell(name)+'</span><div><i style="margin-left:'+100*off/max+'%;width:'+100*v/max+'%"></i>'+(u==null?'':'<i style="background:#909dfa;width:'+100*u/max+'%"></i>')+'</div><span>'+fmt(+v.toFixed(3))+(u==null?'':' / '+fmt(+u.toFixed(3)))+'</span></div>')
+}
+function overview(){
+ if(live){
+  title('Live capture · HTTP requests and GPU windows');
+  const cards=live.phase==='decode'?{'Decode · tok/s':live.decode_tok_s,'Request · output tok/s':live.output_tok_s,'Step · ms':live.ms_per_step,'Busy · %':t.busy_pct}:{'Prompt · tok/s':live.prompt_tok_s_http,'Request · ms':live.wall_ns/1e6,'Busy · %':t.busy_pct};
+  add('<div class=grid>'+Object.entries(cards).map(([k,v])=>'<article>'+k+'<b>'+fmt(v)+'</b></article>').join('')+'</div>');
+  if(live.phase==='decode')add('<p>Steady decode begins at the first _expand_idx_mapping_kernel. HTTP throughput includes prompt processing. Each decode step includes the target and draft graphs.</p>');
+  if(prefill||live.phase==='prefill')add('<p>Prefill includes first-use JIT compilation and generation of the first token.</p>');
+  table([live,...(prefill?[prefill.live]:[])]);
+  table([t,...(prefill?[prefill.trace]:[])].map((x,i)=>({phase:i?'prefill':live.phase,kernels:x.kernel_events,summed_ms:x.summed_kernel_ms,union_ms:x.gpu_wall_ms,overlap_ms:x.total_overlap_ms,busy_pct:x.busy_pct,idle_ms:x.idle_ms,gaps_over_5us:x.cpu.gap_count})));
+  add('<p>'+esc(t.traffic_note)+'</p>');
+  if(prefill){title('Prefill · leading kernels');table(prefill.trace.rows.slice(0,10));title('Prefill detectors');table(prefill.detectors.map(({title,status,summary})=>({title,status,summary})))}
+  return
+ }
+ title('Overview & roofline');
+ const cards={'GPU wall · ms':t.gpu_wall_ms,'Summed kernels · ms':t.summed_kernel_ms,'Overlap saved · ms':t.total_overlap_ms,'GPU busy · %':t.busy_pct,'Idle · ms':t.idle_ms,'Model estimate · GB':w.runtime_bytes/1e9,'Pruned ceiling · tok/s':w.ceiling,'Cold load · s':s.total_s,'Available RAM · GB':m.available/1e9};
+ add('<div class=grid>'+Object.entries(cards).map(([k,v])=>'<article>'+k+'<b>'+fmt(v)+'</b></article>').join('')+'</div>');
+ title('GB10 bandwidth budget');
+ add('<label>Target tokens/s <input id=rate type=range min=0 step=0.1 max='+Math.ceil(w.ceiling*1.25)+' value='+w.unpruned_ceiling+'></label><output></output><meter min=0 max=273 style="width:100%;height:28px"></meter>');
+ const rate=main.querySelector('#rate');
+ rate.oninput=()=>{
+   const gb=273*rate.value/w.ceiling;
+   main.querySelector('meter').value=gb;
+   main.querySelector('output').textContent=rate.value+' tok/s requires '+fmt(gb)+' GB/s · '+fmt(gb/2.73)+'% of peak'
+ };rate.oninput();
+ title('Weight-only ceiling at 273 GB/s · tok/s');
+ bars([['Unpruned',w.unpruned_ceiling],['Adaptive '+fmt(w.prune*100)+'%',w.ceiling]]);
+ add('<p>'+esc(w.assumptions)+'</p><p>Overlap includes all concurrent kernels. PDL causality cannot be established from intervals alone. Profile delta in ns '+fmt(t.reconciliation_ns)+'</p>')
+}
+function kernels(){
+ title('Summed vs incremental wall · ms');
+ add('<button id=swap>Switch modules / kernels</button> <span style="color:#67ebc6">Summed</span> · <span style="color:#909dfa">Incremental</span><section></section>');
+ const section=main.querySelector('section');let toggle=false;
+ function plot(){
+   section.replaceChildren();
+   bars((toggle?t.rows:t.buckets).slice(0,20).map(r=>[r.name,r.summed_ms,r.incremental_wall_ms]),section)
+ }
+ main.querySelector('#swap').onclick=()=>{toggle=!toggle;plot()};plot();
+ add('<p>'+esc(t.traffic_note)+'</p>');
+ for(const [label,data] of [['Modules',t.buckets],['Kernel pairs · PDL candidates',t.pairs],['Module pairs',t.bucket_pairs],['Kernels',t.rows]]){title(label);table(data)}
+}
+function cpu(){
+ title('GPU span · ms');bars([['Busy',t.gpu_wall_ms],['Idle',t.idle_ms]]);
+ title('Attributed gaps over 5 µs · ms');bars(Object.entries(c.cause_ms));
+ title(c.gap_count+' gaps over 5 µs');table([c.percentiles_us]);
+ const bins=[5,10,20,50,100,500,1000,Infinity];
+ bars(bins.slice(1).map((b,i)=>[bins[i]+'–'+b+' µs',c.gap_us.filter(x=>x>bins[i]&&x<=b).length]));
+ title('Worst gaps');table(c.worst);title('Host operations');table(c.ops);
+ if(live)return;
+ add('<p>In Perfetto UI choose Open trace file, select trace.json and inspect CPU threads alongside GPU streams at the listed timestamps. Gap causes reflect concurrent host activity.</p>')
+}
+function opportunities(filter='ALL'){
+ main.replaceChildren();
+ title('Optimization Detectors · '+w.profile);
+ if(!live)add('<p>Weight and routing estimates use the selected profile. Trace, startup and system observations stay fixed. Summed durations can overlap.</p>');
+ for(const state of ['ALL','DETECTED','MITIGATED','INFO']){
+   const count=findings.filter(d=>state==='ALL'||d.status===state).length;
+   add('<button class="'+(filter===state?'on':'')+'">'+state+' · '+count+'</button>');
+   main.lastElementChild.onclick=()=>opportunities(state);
+ }
+ add('<div class="findings"></div>');
+ for(const d of findings){
+   if(filter!=='ALL' && d.status!==filter)continue;
+   main.lastElementChild.insertAdjacentHTML('beforeend',`<article>
+    <strong class="${d.status}">${esc(d.status)}</strong> <span class="pill ${d.severity}">${esc(d.severity)}</span>
+    <h2>${esc(d.title)}</h2><strong>${esc(d.estimated_impact)}</strong>
+    <p>${esc(d.summary)}</p>${esc(d.recommendation)}
+    <p>${d.flags.map(f=>'<code class="pill">'+esc(f)+'</code>').join(' ')}</p>
+    <details><summary>Evidence</summary><pre>${esc(JSON.stringify(d.evidence,null,2))}</pre></details></article>`);
+ }
+ if(!main.lastElementChild.children.length)add('<p>No findings with this status.</p>');
+}
+function weights(){
+ title('Protection lab · global pattern indices');
+ if(live){
+  add('<p>'+esc(lab.note||'No audit loaded')+'</p>');
+  if(lab.sets){
+   title('Deployable budgets');
+   add('<p>Production matches only block 27 in the configured list. Eight more MoE blocks are fixed in MXFP4. Smaller total budgets require a source change.</p>');
+   table(lab.sets.filter(s=>s.name.startsWith('Best deployable')).map(s=>({budget:s.blocks.length,MOE_3BIT_PROTECT_LAYERS:s.blocks.filter(b=>b<28).join(',')||'none',GiB:s.GiB,recovered_NMSE:s.recovered_NMSE})))
+  }
+  title('Protection sets');table(lab.sets||[]);
+  title('Layer ranking · output NMSE per GB');table(lab.ranking||[]);return
+ }
+ const moe=w.layers.filter(r=>r.ordinal!=null),selected=new Set(lab.current_global);
+ add('<p>Mint indicates MXFP4. Select an MoE tile to change its format. Other layers remain fixed.</p><div id=map></div><button id=reset>Current</button><button id=ref>Candidate</button><p>Promotion budget above all-fp3 · MiB</p><input type=range min=0 max='+moe.reduce((a,r)=>a+r.delta_mib,0)+' value='+moe.filter(r=>selected.has(r.layer_idx)).reduce((a,r)=>a+r.delta_mib,0)+'><output></output>');
+ const slider=main.querySelector('input'),map=main.querySelector('#map');
+ function update(){
+ let cost=0,delta=0,ms=0;
+ for(const r of moe){let on=selected.has(r.layer_idx),diff=Number(on)-Number(lab.current_global.includes(r.layer_idx));cost+=on*r.delta_mib;delta+=diff*r.delta_mib;ms+=diff*r.delta_ms}
+ main.querySelector('output').textContent=fmt(cost)+' / '+slider.value+' MiB · '+(cost>+slider.value?'OVER BUDGET':'within budget')+' · change from current '+fmt(delta)+' MiB · '+fmt(ms)+' ms/token';
+ map.innerHTML=w.layers.map(r=>'<button class="'+(selected.has(r.layer_idx)?'on':'')+'" '+(r.ordinal==null?'disabled':'')+'>'+r.layer_idx+' '+r.layer_kind+(r.ordinal==null?'':' #'+r.ordinal)+'</button>').join('');
+ [...map.children].forEach((el,i)=>el.onclick=()=>{if(!selected.delete(i))selected.add(i);update()})
+ }
+ for(const [id,set] of [['reset',lab.current_global],['ref',lab.candidate_global]])main.querySelector('#'+id).onclick=()=>{selected.clear();set.forEach(i=>selected.add(i));update()};
+ slider.oninput=update;update();
+ add('<pre>'+esc(JSON.stringify(lab,null,2))+'</pre><p>'+esc(w.assumptions)+'</p>');
+ title('Baseline formats');table(entries(w.formats));title('Decode bytes per token');table(Object.keys(w.active_bytes).map(name=>({name,pruned:w.active_bytes[name],full:w.unpruned_bytes[name]})));
+ title('Baseline layers');table(w.layers)
+}
+function memory(){
+ function stack(label,obj){
+ title(label);add('<div class=stack>'+Object.values(obj).map((v,i)=>'<div style="background:'+['#67ebc6','#909dfa','#ffc579','#557391'][i]+';width:'+100*v/m.total+'%"></div>').join('')+'</div>');
+ table(Object.entries(obj).map(([name,v])=>({name,GB:v/1e9,bytes:v})))}
+ stack('System snapshot · '+fmt(m.total/1e9)+' GB',{Cached:m.cached,Free:m.free,'Other including model':m.other_including_model});
+ if(live)return;
+ stack('Full reservation scenario',{Weights:m.weights,Virtual:m.kv_virtual,Scratch:Math.max(0,...Object.values(m.scratch)),Remaining:m.scenario_remaining});
+ table([{available:m.available,KV_payload_per_token:m.kv_bytes_per_token,KV_used_estimate:m.kv_used_estimate,KV_committed:m.kv_committed}]);add('<p>'+esc(m.note)+'</p>')
+}
+function cold(){
+ title('Cold load waterfall · seconds');if(!s.phases)return add('No log supplied');
+ bars(s.phases.map(r=>[r.name,r.seconds,null,r.offset_s]));table(s.phases);title('FP3 markers');add('<p>'+esc(s.note)+'</p>');table(s.fp3)
+}
+;["Overview","Optimization Detectors",'PDL & kernels','CPU & gaps',live?'Protection Lab':'Weight map','Unified memory','Cold load'].forEach((x,i)=>{
+ const b=document.createElement('button');nav.append(b);b.textContent=x;b.onclick=()=>{for(const child of nav.children)child.className='';b.className='on';main.replaceChildren();[overview,opportunities,kernels,cpu,weights,memory,cold][i]()}})
+nav.firstChild.click()
+</script>

@@ -1,0 +1,21 @@
+[build-system]
+requires = ["setuptools>=61"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "spark-profiler"
+version = "0.1.0"
+description = "Offline LLM inference profiling for NVIDIA DGX Spark GB10"
+readme = "README.md"
+requires-python = ">=3.10"
+license = {file = "LICENSE"}
+dependencies = []
+
+[project.scripts]
+spark-prof = "spark_profiler.cli:main"
+
+[tool.setuptools]
+packages = ["spark_profiler"]
+
+[tool.setuptools.package-data]
+spark_profiler = ["dashboard.html"]

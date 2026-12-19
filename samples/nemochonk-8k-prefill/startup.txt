@@ -1,0 +1,24 @@
+01-01 00:00:00 Frontend
+01-01 00:01:17 ML5 3-bit mode fp3 in layers.3.mlp.experts
+01-01 00:01:20 Loading weights took 66.59
+01-01 00:01:21 ML5 3-bit mode fp3 in layers.4.mlp.experts
+01-01 00:01:21 Serving the draft
+01-01 00:01:22 ML5 3-bit mode fp3 in layers.5.mlp.experts
+01-01 00:01:23 ML5 3-bit mode fp3 in layers.7.mlp.experts
+01-01 00:01:24 ML5 3-bit mode fp3 in layers.8.mlp.experts
+01-01 00:01:26 ML5 3-bit mode fp3 in layers.9.mlp.experts
+01-01 00:01:27 ML5 3-bit mode fp3 in layers.10.mlp.experts
+01-01 00:01:28 ML5 3-bit mode fp3 in layers.12.mlp.experts
+01-01 00:01:29 ML5 3-bit mode fp3 in layers.13.mlp.experts
+01-01 00:01:30 ML5 3-bit mode fp3 in layers.14.mlp.experts
+01-01 00:01:31 ML5 3-bit mode fp3 in layers.15.mlp.experts
+01-01 00:01:32 Loading weights took 10.28
+01-01 00:01:32 ML5 3-bit mode fp3 in layers.17.mlp.experts
+01-01 00:01:34 ML5 3-bit mode fp3 in layers.18.mlp.experts
+01-01 00:01:35 ML5 3-bit mode fp3 in layers.19.mlp.experts
+01-01 00:01:36 ML5 3-bit mode fp3 in layers.20.mlp.experts
+01-01 00:01:37 ML5 3-bit mode fp3 in layers.22.mlp.experts
+01-01 00:01:38 ML5 3-bit mode fp3 in layers.23.mlp.experts
+01-01 00:01:39 ML5 3-bit mode fp3 in layers.24.mlp.experts
+01-01 00:01:41 ML5 3-bit mode fp3 in layers.25.mlp.experts
+01-01 00:02:12 Ready

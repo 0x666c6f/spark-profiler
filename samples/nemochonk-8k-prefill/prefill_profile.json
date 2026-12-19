@@ -1,0 +1,47 @@
+{
+  "scope": "Eager 8192 execute through sample, sum of CUDA kernel durations",
+  "total_ns": 2144348134,
+  "groups": {
+    "Other": {
+      "ns": 170750624,
+      "percent_fraction": "17075062400/2144348134"
+    },
+    "GDP": {
+      "ns": 779715016,
+      "percent_fraction": "77971501600/2144348134"
+    },
+    "Dense": {
+      "ns": 53935669,
+      "percent_fraction": "5393566900/2144348134"
+    },
+    "Attention": {
+      "ns": 168394253,
+      "percent_fraction": "16839425300/2144348134"
+    },
+    "MoE": {
+      "ns": 971552572,
+      "percent_fraction": "97155257200/2144348134"
+    }
+  },
+  "GDP_peak_increment_bytes": 1147482624,
+  "GDP_peak_less_live_output_delta_bytes": 1097146880,
+  "detail_ns": {
+    "GDP / projection": 328427325,
+    "MoE / input prep": 267328247,
+    "MoE / expert GEMM": 395144909,
+    "Wide read + RMSNorm": 140318700,
+    "MoE / activation": 139265764,
+    "Attention": 168394253,
+    "GDP / FLA": 342941372,
+    "GDP / conv + pack": 85027244,
+    "MoE / other GEMM": 148521089,
+    "Dense": 53935669,
+    "MoE / routing + reduction": 19200770,
+    "Attention outside module": 12285268,
+    "GDP / norm + gate": 12158261,
+    "GDP / other": 11160814,
+    "Other": 16117362,
+    "MoE / other": 2091793,
+    "LM head GEMM": 2029294
+  }
+}
