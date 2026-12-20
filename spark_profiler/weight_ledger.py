@@ -8,6 +8,12 @@ from pathlib import Path
 
 MIB = 2**20
 REFERENCE = (3,4,5,7,10,12,32,33)
+# Routed-expert repack relative to the MXFP4 checkpoint payload (4-bit elements, one scale byte per 32).
+# name -> (format label, weight bytes numerator, denominator, scale bytes multiplier)
+MOE_FORMATS = dict(fp3=('fp3-H64',3,4,1),      # 3-bit FP3 + Hadamard 64, checkpoint scales kept
+                   W25=('W25-WHT64',9,16,0),   # 2.25 bpw WHT64 + LDLQ, scales folded into the budget
+                   MXFP4=('MXFP4',1,1,1),      # Humming MXFP4 as stored
+                   NVFP4=('NVFP4',1,1,2))      # E2M1 with one FP8 scale per 16
 
 
 def headers(root):
@@ -36,8 +42,12 @@ def headers(root):
 
 
 def ledger(root, protect=(0,1,26,27), prune=.35, scores=None, candidate=REFERENCE,
-           shortlist=40704, mtp=True, q2=True, profile="prod"):
+           shortlist=40704, mtp=True, q2=True, profile="prod", moe_format=None):
     root = Path(root)
+    moe_format = moe_format or 'fp3'
+    if moe_format not in MOE_FORMATS:
+        raise ValueError(f'Unknown MoE format {moe_format!r} (use one of {", ".join(MOE_FORMATS)})')
+    label,num,den,scale = MOE_FORMATS[moe_format]
     p = json.loads((root/'params.json').read_text())
     pattern = p['hybrid_layer_pattern']
     experts = [i for i,c in enumerate(pattern) if c=='E']
@@ -50,6 +60,8 @@ def ledger(root, protect=(0,1,26,27), prune=.35, scores=None, candidate=REFERENC
                    on_disk_bytes=0,runtime_bytes=0,formats=Counter()) for i,c in enumerate(pattern)]
     tensors, formats, components = {}, {}, {}
     active, full = Counter(), Counter()
+    detail = {}
+    elements = 0
     for name, shape, dtype, disk in headers(root):
         match = re.match(r'layers\.(\d+)\.(.*)',name)
         source = idx = None
@@ -86,10 +98,14 @@ def ledger(root, protect=(0,1,26,27), prune=.35, scores=None, candidate=REFERENC
                 row = layers[idx]
                 row['ordinal'] = ordinal
                 row['mxfp4_mib'] = row.get('mxfp4_mib',0)+disk/MIB
-                packed = n*3//4 if name.endswith('.weight') else n
+                packed = n*num//den if name.endswith('.weight') else n*scale
+                # Legacy key: packed size of the selected sub-4-bit format (fp3 by default).
                 row['fp3_mib'] = row.get('fp3_mib',0)+packed/MIB
-                if ordinal not in protect:
-                    fmt,size = 'fp3-H64',packed
+                row['packed_format'] = label
+                if name.endswith('.weight'):
+                    elements += 2*n if dtype=='U8' else n
+                if ordinal not in protect and label!='MXFP4':
+                    fmt,size = label,packed
         elif len(shape)==2 and 'router' not in comp and 'conv' not in name:
             if profile != "stock" and (kind in ("GDP","dense","lm_head") or "shared" in comp):
                 fmt,size = 'INT4',math.ceil(n/2)+2*math.ceil(n/128)
@@ -117,15 +133,23 @@ def ledger(root, protect=(0,1,26,27), prune=.35, scores=None, candidate=REFERENC
         elif kind=='lm_head':
             read *= shortlist/p['vocab_size']
         full[comp] += read
-        active[comp] += read*(1-prune if routed and kind=='MoE' else 1)
+        read *= 1-prune if routed and kind=='MoE' else 1
+        active[comp] += read
+        cell = detail.setdefault(comp,Counter())
+        cell[fmt] += read
     if q2:
         extra = math.ceil(p['dim']*p['vocab_size']/4)
         formats['Q2'] = components['Q2'] = dict(runtime_bytes=extra,on_disk_bytes=0)
         full['Q2'] = active['Q2'] = extra
+        detail['Q2'] = Counter(Q2=extra)
     for group in (formats,components):
         for item in group.values():
             for field in ('runtime','on_disk'):
                 item[field+'_gb'] = item[field+'_bytes']/1e9
+    absent = [i for i in experts if 'mxfp4_mib' not in layers[i]]
+    if absent:
+        raise ValueError(f'Checkpoint has no routed expert tensors for MoE pattern index {", ".join(map(str,absent[:8]))}'
+                         +(' …' if len(absent)>8 else ''))
     for i in experts:
         row = layers[i]
         row['delta_mib'] = row['mxfp4_mib']-row['fp3_mib']
@@ -140,7 +164,16 @@ def ledger(root, protect=(0,1,26,27), prune=.35, scores=None, candidate=REFERENC
                       delta_mib=diff('delta_mib'),delta_ms=diff('delta_ms'),
                       source='external_reference' if tuple(candidate)==REFERENCE else 'user_global',
                       local_scores=audit)
-    return dict(profile=profile,topk=p["moe"]["num_experts_per_tok"],tensors=tensors,layers=layers,formats=formats,components=components,
+    dsa = p.get('dsa') or {}
+    routed_runtime = components.get('MoE experts',{}).get('runtime_bytes',0)
+    moe = dict(num_experts=p['moe']['num_experts'],topk=p['moe']['num_experts_per_tok'],layers=len(experts),
+               active_k=p['moe']['num_experts_per_tok']*(1-prune),routed_runtime_bytes=routed_runtime,
+               weights_per_expert=elements/(len(experts)*p['moe']['num_experts']) if experts else 0,
+               format=label,protected_layers=len(set(protect)) if label!='MXFP4' else len(experts))
+    kv = dict(layers=pattern.count('*')+int(mtp),kv_bytes_per_token=2*p['n_kv_heads']*p['head_dim'],
+              index_bytes_per_token=dsa.get('head_dim',0),topk=dsa.get('topk'))
+    return dict(profile=profile,moe_format=moe_format,topk=p["moe"]["num_experts_per_tok"],tensors=tensors,layers=layers,formats=formats,components=components,
+                active_formats=detail,moe=moe,kv=kv,
                 comparison=comparison,prune=prune,shortlist=shortlist,mtp=mtp,
                 on_disk_bytes=sum(x['on_disk_bytes'] for x in formats.values()),
                 runtime_bytes=sum(x['runtime_bytes'] for x in formats.values()),

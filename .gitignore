@@ -19,3 +19,4 @@ detectors_summary.md
 samples/*/trace.json
 samples/*/kernels.json
 capture/
+tmp-test-*/

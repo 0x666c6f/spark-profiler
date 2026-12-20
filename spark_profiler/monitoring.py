@@ -26,13 +26,23 @@ MTP_PAIRS = (('vllm:spec_decode_num_accepted_tokens_total', 'vllm:spec_decode_nu
              ('tensorfold:mtp_accepted_total', 'tensorfold:mtp_drafted_total'),
              ('tensorfold:spec_decode_num_accepted_tokens_total', 'tensorfold:spec_decode_num_draft_tokens_total'))
 MOE_PATTERN = re.compile(r'^(vllm|tensorfold):moe_')
-WANTED = re.compile(r'^((vllm|tensorfold):(num_requests_(running|waiting)|spec_decode_.*|mtp_.*|moe_.*|'
-                    r'(time_to_first_token_seconds|request_time_per_output_token_seconds|request_prompt_tokens)_(bucket|sum|count)|'
-                    r'generation_tokens_total|prompt_tokens_total|kv_cache_usage_perc|'
+WANTED = re.compile(r'^((vllm|tensorfold):(num_requests_(running|waiting)|spec_decode_.*|mtp_.*|moe_.*|decode_rounds_total|'
+                    r'(time_to_first_token_seconds|request_time_per_output_token_seconds|request_prompt_tokens|'
+                    r'request_prefill_time_seconds|request_prefill_seconds|request_prefill_kv_computed_tokens|'
+                    r'iteration_tokens_total)_(bucket|sum|count)|'
+                    r'(request_decode_time_seconds|request_decode_seconds|request_queue_time_seconds|inter_token_latency_seconds)_(sum|count)|'
+                    r'generation_tokens_total|prompt_tokens_total|prompt_tokens_cached_total|kv_cache_usage_perc|'
+                    r'prefix_cache_(hits|queries)_total|(num_)?preemptions_total|cache_config_info|'
                     r'(request_inference_time_seconds|e2e_request_latency_seconds)_sum)|'
-                    r'node_memory_Mem(Available|Total)_bytes|spark_gpu_(utilization_ratio|power_watts|temperature_celsius))$')
+                    r'node_memory_(MemAvailable|MemTotal|MemFree|Cached|SwapTotal|SwapFree)_bytes|node_vmstat_oom_kill|'
+                    r'spark_inference_container_(oom_killed|restart_count)|'
+                    r'spark_gpu_(utilization_ratio|power_watts|temperature_celsius))$')
+LABELED = re.compile(r'moe_.*expert|_per_pos_total$')  # series kept per label set as well as summed
+SERIES_LABELS = ('layer', 'expert', 'position')
+EXPERT_LOAD = re.compile(r'moe_.*expert_?(tokens|hits|load|count|select)')
 VARIANCE_PP = 10.0  # acceptance spread across buckets that marks MTP-driven throughput variance
 MIN_BUCKET_SAMPLES = 3
+DIP = 0.05  # per-stream throughput drop versus the reference bucket that counts as a dip
 INF = math.inf
 
 
@@ -150,13 +160,23 @@ def counter_deltas(points):
 
 
 def hist_deltas(points):
-    """``{ts: {le: cumulative}}`` → ``{ts: {le: delta}}`` handling resets."""
+    """``{ts: {le: cumulative}}`` → ``{ts: {le: delta}}`` handling resets.
+
+    A bucket that first appears mid-window (a restart onto a build with another bucket layout) has no
+    baseline, so it is left out of that step instead of counting its whole cumulative value as new requests.
+    """
     out = {}
     items = sorted(points.items())
     for (_, h0), (t1, h1) in zip(items, items[1:]):
         reset = any(h1.get(le, 0) < v for le, v in h0.items())
-        out[t1] = {le: (v if reset else v - h0.get(le, 0)) for le, v in h1.items()}
+        out[t1] = dict(h1) if reset else {le: v - h0[le] for le, v in h1.items() if le in h0}
     return out
+
+
+def counter_resets(points):
+    """Number of decreases in a cumulative series: server restarts inside the window."""
+    values = [v for _, v in sorted(points.items())]
+    return sum(b < a for a, b in zip(values, values[1:]))
 
 
 def _step_of(points):
@@ -238,6 +258,22 @@ class PromSource:
                 out.setdefault(ts, {})[le] = v
         return out
 
+    def labeled(self, name, by, counter=True):
+        """``{label values joined by '/': value}``: window increase for counters, window mean for gauges."""
+        window = int(max(self.end - self.start, self.step))
+        fn = 'increase' if counter else 'avg_over_time'
+        expr = f'sum by ({",".join(by)})({fn}({name}{{{self.sel}}}[{window}s]))'
+        out = {}
+        for labels, points in self.prom.query_range(expr, self.end, self.end, self.step):
+            if points:
+                out['/'.join(labels[k] for k in by if k in labels)] = points[max(points)]
+        return out
+
+    def labels(self, name):
+        """Label set of an info-style metric (latest series in the window)."""
+        rows = [r for r in self.prom.query_range(f'{name}{{{self.sel}}}', self.start, self.end, self.step) if r[1]]
+        return dict(max(rows, key=lambda r: max(r[1]))[0]) if rows else {}
+
 
 # ---------------------------------------------------------------- exposition snapshots
 
@@ -259,19 +295,32 @@ def parse_exposition(text, wanted=WANTED):
         if not math.isfinite(value):
             continue
         name = m[1]
+        labels = dict(LABEL.findall(m[3] or ''))
         if name.endswith('_bucket'):
-            le = dict(LABEL.findall(m[3] or '')).get('le', '+Inf')
+            le = labels.get('le', '+Inf')
             key = 'inf' if le == '+Inf' else le
             h = out.setdefault(name, {})
             h[key] = h.get(key, 0.0) + value
-        else:
-            out[name] = out.get(name, 0.0) + value
+            continue
+        out[name] = out.get(name, 0.0) + value
+        if name.endswith('_info'):
+            out[name + '|labels'] = labels
+        elif LABELED.search(name):
+            key = '/'.join(labels[k] for k in SERIES_LABELS if k in labels)
+            if key:
+                series = out.setdefault(name + '|series', {})
+                series[key] = series.get(key, 0.0) + value
     return out
 
 
 def meminfo_metrics(text):
-    info = {line.split(':')[0]: int(line.split()[1]) * 1024 for line in text.splitlines() if line.endswith('kB')}
-    return {f'node_memory_{k}_bytes': float(info[k]) for k in ('MemAvailable', 'MemTotal') if k in info}
+    info = {}
+    for line in text.splitlines():
+        parts = line.split()
+        if len(parts) >= 3 and parts[2] == 'kB' and parts[1].isdigit():
+            info[parts[0].rstrip(':')] = int(parts[1]) * 1024
+    return {f'node_memory_{k}_bytes': float(info[k])
+            for k in ('MemAvailable', 'MemTotal', 'MemFree', 'Cached', 'SwapTotal', 'SwapFree') if k in info}
 
 
 def snapshot_record(metrics_text, meminfo_text=None, ts=None):
@@ -290,7 +339,27 @@ class SnapshotSource:
         self.step = _step_of({ts: 0 for ts, _ in self.records})
 
     def names(self):
-        return {n for _, m in self.records for n in m}
+        return {n for _, m in self.records for n in m if '|' not in n}
+
+    def labeled(self, name, by, counter=True):
+        rows = [m[name + '|series'] for _, m in self.records if isinstance(m.get(name + '|series'), dict)]
+        if not rows:
+            return {}
+        out = {}
+        for key in rows[-1]:
+            values = [float(r[key]) for r in rows if finite(r.get(key))]
+            if not values:
+                continue
+            if counter:
+                # A lone snapshot has no window: report the cumulative value.
+                out[key] = values[-1] - values[0] if len(values) > 1 and values[-1] >= values[0] else values[-1]
+            else:
+                out[key] = sum(values) / len(values)
+        return out
+
+    def labels(self, name):
+        return next((dict(m[name + '|labels']) for _, m in reversed(self.records)
+                     if isinstance(m.get(name + '|labels'), dict)), {})
 
     def _scalar(self, name):
         return {ts: float(m[name]) for ts, m in self.records if finite(m.get(name))}
@@ -364,11 +433,12 @@ def mtp_summary(samples, source, metric=None):
                 lowest_bucket=min(rated, key=rated.get) if rated else None, interpretation=verdict)
 
 
-def moe_summary(active_k, distinct=None, nominal_k=NOMINAL_K, source=None, metrics=(), reason=None):
+def moe_summary(active_k, distinct=None, nominal_k=NOMINAL_K, source=None, metrics=(), reason=None, expert_load=None):
     active = [v for v in active_k if finite(v)]
+    extra = dict(expert_load=expert_load) if expert_load else {}
     if not active:
         return dict(available=False, source=source, nominal_k=nominal_k,
-                    reason=reason or 'MoE router metrics not exposed on this node')
+                    reason=reason or 'MoE router metrics not exposed on this node', **extra)
     nominal_k = nominal_k or NOMINAL_K
     mean = sum(active) / len(active)
     distinct = [v for v in (distinct or ()) if finite(v)]
@@ -377,7 +447,267 @@ def moe_summary(active_k, distinct=None, nominal_k=NOMINAL_K, source=None, metri
                               p95=num(quantile(active, .95), 3)),
                 pruning_rate_pct=num(100 * (1 - mean / nominal_k), 2),
                 distinct_experts_per_step=dict(mean=num(sum(distinct) / len(distinct), 2), max=num(max(distinct), 2),
-                                               steps=len(distinct)) if distinct else None)
+                                               steps=len(distinct)) if distinct else None, **extra)
+
+
+def expert_load_stats(loads, num_experts=None, top=8):
+    """Skew statistics for per-expert routing load ``{expert or layer/expert: tokens}``."""
+    values = {str(k): float(v) for k, v in (loads or {}).items() if finite(v) and v >= 0}
+    total = sum(values.values())
+    if not values or total <= 0:
+        return None
+    n = max(len(values), int(num_experts or 0))
+    shares = sorted((v / total for v in values.values()), reverse=True) + [0.0] * (n - len(values))
+    uniform = 1 / n
+    entropy = -sum(x * math.log(x) for x in shares if x > 0)
+    gini = sum((2 * (i + 1) - n - 1) * x for i, x in enumerate(reversed(shares))) / n
+    cv = math.sqrt(sum((x - uniform) ** 2 for x in shares) / n) / uniform
+    head = max(1, math.ceil(.05 * n))
+    hot = sorted(values.items(), key=lambda kv: (-kv[1], kv[0]))[:top]
+    return dict(experts=n, observed=len(values), total=num(total, 1), max_share_pct=num(100 * shares[0], 3),
+                max_over_uniform=num(shares[0] / uniform, 2), top5pct_share_pct=num(100 * sum(shares[:head]), 2),
+                gini=num(gini, 4), cv=num(cv, 4),
+                normalized_entropy=num(entropy / math.log(n), 4) if n > 1 else 1.0,
+                effective_experts=num(math.exp(entropy), 1), cold_experts=sum(x == 0 for x in shares),
+                hot=[dict(expert=k, share_pct=num(100 * v / total, 3), x_uniform=num(v / total / uniform, 2)) for k, v in hot])
+
+
+def speculative_summary(samples, positions=None, source=None, k_hint=None):
+    """MTP efficiency from ``[{running, accepted, drafted, rounds?, generation?, seconds?}]``.
+
+    Tokens per decode round, per-position acceptance, and for each concurrency bucket a split of the
+    per-stream throughput change into an acceptance component and a step-time component.
+    """
+    rows = [s for s in samples if finite(s.get('drafted')) and s['drafted'] > 0 and finite(s.get('accepted'))]
+    if not rows:
+        return dict(available=False, source=source, reason='No speculative/MTP draft activity in the window')
+    counted = [s for s in rows if finite(s.get('rounds')) and s['rounds'] > 0]
+    positions = [p for p in (positions or ()) if finite(p.get('accepted'))]
+    if counted:
+        k, basis = sum(s['drafted'] for s in counted) / sum(s['rounds'] for s in counted), 'draft_rounds_counter'
+    elif positions or k_hint:
+        k, basis = (len(positions) or k_hint), 'drafted_over_k'
+    else:
+        k, basis = None, 'generation_minus_accepted'
+
+    def rounds_of(s):
+        if finite(s.get('rounds')) and s['rounds'] > 0:
+            return s['rounds']
+        if k:
+            return s['drafted'] / k
+        return s['generation'] - s['accepted'] if finite(s.get('generation')) and s['generation'] > s['accepted'] else None
+
+    paired = [(s, rounds_of(s)) for s in rows]
+    paired = [(s, r) for s, r in paired if r]
+    rounds = sum(r for _, r in paired)
+    accepted, drafted = sum(s['accepted'] for s in rows), sum(s['drafted'] for s in rows)
+    per_round = 1 + sum(s['accepted'] for s, _ in paired) / rounds if rounds else None
+    pos_rows, prev = [], None
+    for p in sorted(positions, key=lambda p: p.get('position', 0)):
+        base = p['verified'] if finite(p.get('verified')) and p['verified'] > 0 else rounds
+        rate = ratio(p['accepted'], base)
+        pos_rows.append(dict(position=p.get('position'), accepted=num(p['accepted'], 1), verified=num(base, 1),
+                             acceptance_pct=num(100 * rate, 2) if rate is not None else None,
+                             conditional_pct=num(100 * p['accepted'] / prev, 2) if prev else (num(100 * rate, 2) if rate is not None else None)))
+        prev = p['accepted']
+    buckets = {}
+    for s, r in paired:
+        key = concurrency_bucket(s.get('running')) if s.get('aligned', True) else None
+        if key is None or not finite(s.get('seconds')) or s['seconds'] <= 0:
+            continue
+        b = buckets.setdefault(key, dict(n=0, rounds=0.0, acc=0.0, gen=0.0, secs=0.0, stream=0.0, itl_s=0.0, itl_n=0.0))
+        b['n'] += 1
+        b['rounds'] += r
+        b['acc'] += s['accepted']
+        b['gen'] += s['generation'] if finite(s.get('generation')) else r + s['accepted']
+        b['secs'] += s['seconds']
+        b['stream'] += s['running'] * s['seconds']
+        if finite(s.get('itl_seconds')) and finite(s.get('itl_count')) and s['itl_count'] > 0:
+            b['itl_s'] += s['itl_seconds']
+            b['itl_n'] += s['itl_count']
+    table = {}
+    for key in CONCURRENCY:
+        b = buckets.get(key)
+        if not b:
+            table[key] = dict(samples=0, rounds=0, tokens_per_round=None, round_ms=None, step_basis=None, stream_tok_s=None,
+                              aggregate_tok_s=None, running_mean=None)
+            continue
+        # Inter-token latency is observed once per decode round, so it gives the step time each stream saw.
+        # Without it, request-seconds (running x dt) per round is the fallback and inherits gauge sampling error.
+        measured = b['itl_n'] > 0
+        step_s = b['itl_s'] / b['itl_n'] if measured else b['stream'] / b['rounds']
+        emitted = 1 + b['acc'] / b['rounds']
+        table[key] = dict(samples=b['n'], rounds=num(b['rounds'], 1), tokens_per_round=num(emitted, 4),
+                          round_ms=num(1000 * step_s, 3), step_basis='inter_token_latency' if measured else 'request_seconds',
+                          stream_tok_s=num(emitted / step_s, 3) if step_s > 0 else None,
+                          aggregate_tok_s=num(b['gen'] / b['secs'], 3), running_mean=num(b['stream'] / b['secs'], 3))
+    eligible = [key for key in CONCURRENCY if table[key]['samples'] >= MIN_BUCKET_SAMPLES and table[key]['round_ms']
+                and table[key]['stream_tok_s']]
+    split = []
+    for key in eligible[1:]:
+        a, ref = table[key], table[eligible[0]]
+        acc_ratio = a['tokens_per_round'] / ref['tokens_per_round']
+        step_ratio = a['round_ms'] / ref['round_ms']
+        stream_ratio = a['stream_tok_s'] / ref['stream_tok_s']
+        cause, share = 'none', None
+        if stream_ratio > 0 and 1 - stream_ratio >= DIP:
+            mtp, step = max(0.0, -math.log(acc_ratio)), max(0.0, math.log(step_ratio))
+            share = 100 * mtp / (mtp + step) if mtp + step > 0 else 0.0
+            cause = 'mtp_acceptance' if share >= 60 else 'step_time' if share <= 40 else 'mixed'
+        ideal = a['running_mean'] / ref['running_mean']
+        scaling = a['aggregate_tok_s'] / ref['aggregate_tok_s']
+        split.append(dict(bucket=key, reference=eligible[0], stream_tok_s_ratio=num(stream_ratio, 4),
+                          acceptance_ratio=num(acc_ratio, 4), step_time_ratio=num(step_ratio, 4),
+                          stream_drop_pct=num(100 * (1 - stream_ratio), 2), mtp_share_pct=num(share, 1),
+                          step_share_pct=num(100 - share, 1) if share is not None else None, cause=cause,
+                          aggregate_scaling=num(scaling, 3), ideal_scaling=num(ideal, 3),
+                          batch_efficiency_pct=num(100 * scaling / ideal, 1) if ideal > 0 else None))
+    return dict(available=True, source=source, rounds_basis=basis, rounds=num(rounds, 1) if rounds else None,
+                accepted=num(accepted, 1), drafted=num(drafted, 1), acceptance_pct=num(100 * accepted / drafted, 2),
+                draft_tokens_per_round=num(sum(s['drafted'] for s, _ in paired) / rounds, 3) if rounds else None,
+                tokens_per_round=num(per_round, 4), positions=pos_rows or None, buckets=table, decomposition=split,
+                note='round_ms is engine step time: request-seconds per decode round. '
+                     'Per-stream tok/s = tokens per round / step time, so its change splits into an acceptance and a step-time part.')
+
+
+SEGMENT_BOUNDS = ((0.0, 1024.0), (1024.0, 8192.0), (8192.0, INF))
+
+
+def segment_tokens(cumulative):
+    """Request count and token mass per prompt segment from a cumulative length histogram (bucket midpoints)."""
+    out = {k: dict(count=0.0, tokens=0.0) for k in SEGMENTS}
+    prev_le = prev_c = 0.0
+    for le, c in sorted((float(le), c) for le, c in cumulative.items()):
+        n = c - prev_c
+        if n > 0 and le == INF:
+            # Open-ended bucket: counted as >8K like segment_fractions, length unknown so 1.5x the last bound.
+            out[SEGMENTS[2]]['count'] += n
+            out[SEGMENTS[2]]['tokens'] += n * 1.5 * max(prev_le, 8192.0)
+        elif n > 0:
+            for key, (a, b) in zip(SEGMENTS, SEGMENT_BOUNDS):
+                lo, hi = max(prev_le, a), min(le, b)
+                if hi > lo:
+                    part = n * (hi - lo) / (le - prev_le)
+                    out[key]['count'] += part
+                    out[key]['tokens'] += part * (lo + hi) / 2
+        if le != INF:
+            prev_le = le
+        prev_c = max(c, prev_c)
+    return out
+
+
+def _prefill_row(count, seconds, tokens, hist=None, samples=None):
+    stats = hist_stats(hist) if hist else latency_stats(samples or [])
+    return dict(count=num(count, 1), p50_ms=stats['p50_ms'], p95_ms=stats['p95_ms'],
+                mean_ms=num(_ms(ratio(seconds, count)), 3), mean_tokens=num(ratio(tokens, count), 1),
+                tok_s=num(ratio(tokens, seconds), 1), ms_per_ktok=num(_ms(ratio(seconds, tokens / 1000 if tokens else None)), 3))
+
+
+def match_segments(latency, counts):
+    """Comonotone split of one step's latency histogram across segments ordered by length.
+
+    Prefill time grows with computed tokens, so within a step the longest prompts take the slowest
+    buckets. Returns ``{segment: [(lo, hi, n)]}`` bucket increments.
+    """
+    out = {k: [] for k in SEGMENTS}
+    queue = [[k, counts[k]] for k in SEGMENTS if counts[k] > 0]
+    prev_le = prev_c = 0.0
+    for le, c in sorted((float(le), c) for le, c in latency.items()):
+        n = c - prev_c
+        while n > 1e-9 and queue:
+            take = n if len(queue) == 1 else min(n, queue[0][1])
+            out[queue[0][0]].append((prev_le, le, take))
+            n -= take
+            queue[0][1] -= take
+            if queue[0][1] <= 1e-9 and len(queue) > 1:
+                queue.pop(0)
+        if le != INF:
+            prev_le = le
+        prev_c = max(c, prev_c)
+    return out
+
+
+def prefill_from_histograms(prefill, lengths, total_sum, origin, basis, tokens_total=None):
+    """Prefill latency and tok/s by prompt segment from per-step histogram deltas."""
+    td, ld = hist_deltas(prefill), hist_deltas(lengths)
+    sums = {t: d for t, d, _ in counter_deltas(total_sum)}
+    overall, seg_inc = {}, {k: {} for k in SEGMENTS}
+    seg = {k: dict(count=0.0, tokens=0.0, seconds=0.0) for k in SEGMENTS}
+    unattributed = 0.0
+    mixed = 0
+    for ts, h in td.items():
+        n = max(h.values(), default=0)
+        if n <= 0:
+            continue
+        for le, v in h.items():
+            overall[le] = overall.get(le, 0) + v
+        mix = segment_tokens(ld[ts]) if ts in ld else None
+        requests = sum(m['count'] for m in mix.values()) if mix else 0
+        if requests <= 0:
+            unattributed += n
+            continue
+        mixed += sum(m['count'] > 0 for m in mix.values()) > 1
+        parts = match_segments(h, {k: n * m['count'] / requests for k, m in mix.items()})
+        # Bucket midpoints give each segment's share of the step's exact prefill seconds.
+        weight = {k: sum(c * ((lo + hi) / 2 if hi != INF else lo) for lo, hi, c in v) for k, v in parts.items()}
+        scale = ratio(sums.get(ts, 0), sum(weight.values()))
+        for key, rows in parts.items():
+            for _, hi, c in rows:
+                seg_inc[key][hi] = seg_inc[key].get(hi, 0) + c
+            seg[key]['count'] += sum(c for _, _, c in rows)
+            seg[key]['tokens'] += mix[key]['tokens'] * n / requests
+            seg[key]['seconds'] += weight[key] * scale if scale is not None else 0.0
+    if not overall:
+        return None
+
+    def cumulative(increments):
+        total, out = 0.0, {}
+        for le, c in sorted(increments.items()):
+            total += c
+            out[le] = total
+        return out
+    count, seconds = max(overall.values()), sum(sums.values())
+    estimated = sum(x['tokens'] for x in seg.values())
+    exact = finite(tokens_total) and tokens_total > 0
+    calibration = None
+    if exact and estimated > 0:
+        # The exact token counter removes the midpoint bias. Requests without a length histogram keep the mean length,
+        # and a segment's mean never leaves its own bounds.
+        calibration = tokens_total * (1 - unattributed / count) / estimated
+        for key, (lo, hi) in zip(SEGMENTS, SEGMENT_BOUNDS):
+            n = seg[key]['count']
+            seg[key]['tokens'] = min(max(seg[key]['tokens'] * calibration, lo * n), hi * n) if n > 0 else 0.0
+    tokens = tokens_total if exact else estimated or None     # unknown lengths: no tok/s rather than 0
+    return dict(source='prometheus_range_estimate', origin=origin, basis=basis, token_calibration=num(calibration, 4),
+                overall=_prefill_row(count, seconds, tokens, overall),
+                segments={k: _prefill_row(seg[k]['count'], seg[k]['seconds'], seg[k]['tokens'], cumulative(seg_inc[k]))
+                          if seg_inc[k] else _prefill_row(0, None, None) for k in SEGMENTS},
+                mixed_steps=mixed, unattributed_requests=num(unattributed, 1),
+                note='Histogram estimate. Segment lengths use bucket midpoints, rescaled to the exact token counter when it '
+                     'is exposed. In a step mixing lengths the longest prompts are matched to the slowest prefill buckets.')
+
+
+def phases_from_requests(rows):
+    """Exact prefill / decode phases from request records ``{tokens, prefill_s, decode_s?, output_tokens?}``."""
+    segs = {k: [] for k in SEGMENTS}
+    for r in rows:
+        key = prompt_segment(r['tokens'])
+        if key:
+            segs[key].append(r)
+    total = lambda items, field: sum(r[field] for r in items if finite(r.get(field)))
+    row = lambda items: _prefill_row(len(items), total(items, 'prefill_s'), total(items, 'tokens'),
+                                     samples=[r['prefill_s'] for r in items])
+    decoded = [r for r in rows if finite(r.get('decode_s')) and r['decode_s'] > 0]
+    seconds, generated = total(decoded, 'decode_s'), total(decoded, 'output_tokens')
+    prefill_s = total(rows, 'prefill_s')
+    return dict(source='request_samples',
+                prefill=dict(source='request_samples', basis='request_tokens', overall=row(rows),
+                             segments={k: row(v) for k, v in segs.items()}, note='Exact per-request prefill time and length.'),
+                decode=dict(seconds=num(seconds, 3), requests=len(decoded), generation_tokens=num(generated, 1),
+                            stream_tok_s=num(ratio(generated, seconds), 2), round_ms=None, rounds=None) if decoded else None,
+                queue=None, iteration_tokens=None,
+                split=dict(prefill_pct=num(100 * prefill_s / (prefill_s + seconds), 2),
+                           decode_pct=num(100 * seconds / (prefill_s + seconds), 2)) if prefill_s + seconds > 0 else None)
 
 
 def ttft_from_requests(rows):
@@ -446,7 +776,8 @@ def host_ram(total=None, available=None, min_available=None, breakdown=None, sou
 def empty_summary(node, label, reason, nominal_k=NOMINAL_K):
     return dict(node=node, label=label or node, source=None, active=False, family=None, window=None,
                 concurrency=None, mtp=dict(available=False, reason=reason), moe=moe_summary([], nominal_k=nominal_k, reason=reason),
-                ttft=None, tpot=None, throughput=None, kv_cache=None, host_ram=host_ram(), gpu=None, errors=[reason])
+                ttft=None, tpot=None, throughput=None, kv_cache=None, host_ram=host_ram(), gpu=None,
+                speculative=dict(available=False, reason=reason), phases=None, cache=None, system=None, errors=[reason])
 
 
 def _resolve(names, candidates):
@@ -487,25 +818,42 @@ def summarize(source, node, label=None, nominal_k=NOMINAL_K, breakdown=None):
     peak = safe(source.gauge, running_name, 'sum', 'max') if running_name and isinstance(source, PromSource) else running
     waiting = safe(source.gauge, waiting_name) if waiting_name else {}
     gen_name = pick('generation_tokens_total')
-    gen = {t: (d, dt) for t, d, dt in counter_deltas(safe(source.counter, gen_name))} if gen_name else {}
+    gen_points = safe(source.counter, gen_name) if gen_name else {}
+    gen = {t: (d, dt) for t, d, dt in counter_deltas(gen_points)}
+    restarts = counter_resets(gen_points)
+    if restarts:
+        errors.append(f'{restarts} counter reset(s) in the window: the server restarted, so metrics may mix deployments')
 
     # 1. MTP acceptance aligned with concurrency at each step
     if pair:
         acc = {t: (d, dt) for t, d, dt in counter_deltas(safe(source.counter, pair[0]))}
-        dra = {t: d for t, d, _ in counter_deltas(safe(source.counter, pair[1]))}
+        dra = {t: (d, dt) for t, d, dt in counter_deltas(safe(source.counter, pair[1]))}
         busy_name = pick('request_inference_time_seconds_sum') or pick('e2e_request_latency_seconds_sum')
         little = {t: d / dt for t, d, dt in counter_deltas(safe(source.counter, busy_name)) if dt > 0} if busy_name else {}
+        rounds_name = pick('spec_decode_num_drafts_total') or pick('decode_rounds_total')
+        rounds = {t: d for t, d, _ in counter_deltas(safe(source.counter, rounds_name))} if rounds_name else {}
+        itl = pick('inter_token_latency_seconds_sum')
+        itl_s = {t: d for t, d, _ in counter_deltas(safe(source.counter, itl))} if itl else {}
+        itl_n = {t: d for t, d, _ in counter_deltas(safe(source.counter, itl[:-len('_sum')] + '_count'))} if itl else {}
         samples = []
         for t, (a, dt) in acc.items():
-            if t not in dra:
-                continue
+            if t not in dra or dra[t][1] != dt:
+                continue    # a missed scrape of one counter: the two deltas would cover different intervals
             basis, value = next(((b, v) for b, v in (('gauge_avg', running.get(t)), ('gauge_max', peak.get(t)),
                                                       ('littles_law', little.get(t))) if finite(v) and v > 0), (None, None))
-            samples.append(dict(running=value, basis=basis, accepted=a, drafted=dra[t], aligned=dt <= 1.5 * step,
-                                generation=gen.get(t, (None,))[0], seconds=dt))
+            samples.append(dict(running=value, basis=basis, accepted=a, drafted=dra[t][0], aligned=dt <= 1.5 * step,
+                                generation=gen.get(t, (None,))[0], seconds=dt, rounds=rounds.get(t),
+                                itl_seconds=itl_s.get(t), itl_count=itl_n.get(t)))
         mtp = mtp_summary(samples, source.origin, metric=f'{pair[0]} / {pair[1]}')
+        pos_name, ver_name = pick('spec_decode_num_accepted_tokens_per_pos_total'), pick('spec_decode_num_verified_tokens_per_pos_total')
+        by_pos = safe(source.labeled, pos_name, ('position',)) if pos_name else {}
+        verified = safe(source.labeled, ver_name, ('position',)) if ver_name else {}
+        positions = [dict(position=int(k), accepted=v, verified=verified.get(k))
+                     for k, v in by_pos.items() if str(k).isdigit()]
+        speculative = speculative_summary(samples, positions, source.origin)
     else:
         mtp = mtp_summary([], source.origin)
+        speculative = dict(available=False, source=source.origin, reason='No MTP acceptance metrics found')
 
     # 2. MoE router
     moe_names = sorted(n for n in names if MOE_PATTERN.match(n))
@@ -565,9 +913,133 @@ def summarize(source, node, label=None, nominal_k=NOMINAL_K, breakdown=None):
     active = bool(mtp.get('available') or (requests or 0) > 0 or (concurrency and concurrency['busy_steps']))
     window = (dict(start=source.start, end=source.end, step_s=source.step) if isinstance(source, PromSource) else
               dict(start=source.records[0][0], end=source.records[-1][0], step_s=num(source.step, 3)) if source.records else None)
+    if window:
+        window['counter_resets'] = restarts
     return dict(node=node, label=label or node, source=source.origin, active=active, family=family, window=window,
                 concurrency=concurrency, mtp=mtp, moe=moe, ttft=ttft, tpot=tpot, throughput=throughput,
-                kv_cache=kv, host_ram=ram, gpu=gpu or None, errors=errors)
+                kv_cache=kv, host_ram=ram, gpu=gpu or None, speculative=speculative,
+                phases=_phases(source, pick, safe, gen), cache=_cache(source, pick, safe),
+                system=_system(source, names, safe), errors=errors)
+
+
+def _phases(source, pick, safe, gen):
+    """Prefill versus decode regime: per-segment prefill tok/s, decode round time, queueing and chunk sizes."""
+    total = lambda name: sum(d for _, d, _ in counter_deltas(safe(source.counter, name))) if name else None
+    pname = pick('request_prefill_time_seconds_bucket') or pick('request_prefill_seconds_bucket')
+    dname = pick('request_decode_time_seconds_sum') or pick('request_decode_seconds_sum')
+    if not pname and not dname:
+        return None
+    prefill = decode = queue = chunks = None
+    prefill_s = decode_s = None
+    if pname:
+        computed = pick('request_prefill_kv_computed_tokens_bucket')
+        lname, basis = (computed, 'kv_computed_tokens') if computed else (pick('request_prompt_tokens_bucket'), 'prompt_tokens')
+        base = pname[:-len('_bucket')]
+        psum = safe(source.counter, base + '_sum')
+        prefill_s = sum(d for _, d, _ in counter_deltas(psum))
+        tokens = total(lname[:-len('_bucket')] + '_sum') if lname else None
+        prefill = prefill_from_histograms(safe(source.hist, pname), safe(source.hist, lname) if lname else {},
+                                          psum, source.origin, basis, tokens)
+    if dname:
+        decode_s = total(dname)
+        requests = total(dname[:-len('_sum')] + '_count')
+        generated = sum(d for d, _ in gen.values()) if gen else None
+        itl = pick('inter_token_latency_seconds_sum')
+        rounds = total(itl[:-len('_sum')] + '_count') if itl else None
+        decode = dict(seconds=num(decode_s, 3), requests=num(requests, 1), generation_tokens=num(generated, 1),
+                      stream_tok_s=num(ratio(generated, decode_s), 2),
+                      round_ms=num(_ms(ratio(total(itl), rounds)), 3) if itl else None, rounds=num(rounds, 1)) if decode_s else None
+    qname = pick('request_queue_time_seconds_sum')
+    if qname:
+        waited, n = total(qname), total(qname[:-len('_sum')] + '_count')
+        queue = dict(seconds=num(waited, 3), mean_ms=num(_ms(ratio(waited, n)), 3))
+    iname = pick('iteration_tokens_total_bucket')
+    if iname:
+        hist = {}
+        for h in hist_deltas(safe(source.hist, iname)).values():
+            for le, v in h.items():
+                hist[le] = hist.get(le, 0) + v
+        if hist and max(hist.values()) > 0:
+            base = iname[:-len('_bucket')]
+            prev, top = 0.0, None
+            for le, c in sorted(hist.items()):
+                if c > prev and le != INF:
+                    top = le
+                prev = max(prev, c)
+            count = max(hist.values())
+            small = max((c for le, c in hist.items() if le <= 512), default=0.0)
+            chunks = dict(iterations=num(count, 1), mean=num(ratio(total(base + '_sum'), total(base + '_count')), 2),
+                          p50=num(hist_quantile(hist, .5), 1), p95=num(hist_quantile(hist, .95), 1), max_le=top,
+                          # Iterations above 512 tokens are prefill chunks; their median is the typical chunk size.
+                          prefill_chunks=num(count - small, 1),
+                          prefill_chunk_p50=num(hist_quantile(hist, (small + .5 * (count - small)) / count), 1) if count > small else None)
+    busy = (prefill_s or 0) + (decode_s or 0)
+    tname = pick('request_prompt_tokens_sum')
+    prompt = num(ratio(total(tname), total(tname[:-len('_sum')] + '_count')), 1) if tname else None
+    return dict(source=source.origin, prefill=prefill, decode=decode, queue=queue, iteration_tokens=chunks,
+                mean_prompt_tokens=prompt,
+                split=dict(prefill_pct=num(100 * (prefill_s or 0) / busy, 2), decode_pct=num(100 * (decode_s or 0) / busy, 2))
+                if busy > 0 else None)
+
+
+def _typed(value):
+    if value in (None, '', 'None'):
+        return None
+    if value in ('True', 'False'):
+        return value == 'True'
+    try:
+        number = float(value)
+    except (TypeError, ValueError):
+        return value
+    return int(number) if number.is_integer() and math.isfinite(number) else number if math.isfinite(number) else None
+
+
+KV_CONFIG_KEYS = ('kv_cache_memory_bytes', 'kv_cache_size_tokens', 'kv_cache_max_concurrency', 'num_gpu_blocks', 'block_size',
+                  'enable_prefix_caching', 'cache_dtype', 'gpu_memory_utilization', 'kv_offloading_backend')
+
+
+def _cache(source, pick, safe):
+    """Prefix-cache effectiveness, KV pool configuration (``cache_config_info`` labels) and preemptions."""
+    total = lambda name: sum(d for _, d, _ in counter_deltas(safe(source.counter, name))) if name else None
+    hits, queries = total(pick('prefix_cache_hits_total')), total(pick('prefix_cache_queries_total'))
+    cfg_name = pick('cache_config_info')
+    labels = safe(source.labels, cfg_name) if cfg_name else {}
+    config = {k: _typed(labels[k]) for k in KV_CONFIG_KEYS if k in labels} or None
+    preempt = pick('num_preemptions_total') or pick('preemptions_total')
+    cached = total(pick('prompt_tokens_cached_total'))
+    if hits is None and queries is None and not config and not preempt and cached is None:
+        return None
+    pool, size = (config or {}).get('kv_cache_memory_bytes'), (config or {}).get('kv_cache_size_tokens')
+    return dict(prefix=dict(queries=num(queries, 1), hits=num(hits, 1), hit_rate_pct=num(_pct(hits, queries), 2),
+                            cached_prompt_tokens=num(cached, 1), enabled=(config or {}).get('enable_prefix_caching')),
+                kv_config=config, kv_pool_gib=num(ratio(pool, GiB), 3) if finite(pool) else None,
+                kv_bytes_per_token=num(ratio(pool, size), 1) if finite(pool) and finite(size) else None,
+                preemptions=num(total(preempt), 1) if preempt else None)
+
+
+def _pct(a, b):
+    r = ratio(a, b)
+    return 100 * r if r is not None else None
+
+
+def _system(source, names, safe):
+    """Memory pressure signals beyond MemAvailable: free, page cache, swap, OOM kills, container restarts."""
+    def last(name, agg='sum', over='avg'):
+        points = safe(source.gauge, name, agg, over) if name in names else {}
+        return points[max(points)] if points else None
+
+    def grew(name):
+        points = safe(source.gauge, name, 'max', 'max') if name in names else {}
+        return max(points.values()) - min(points.values()) if points else None
+    free, cached = last('node_memory_MemFree_bytes'), last('node_memory_Cached_bytes')
+    swap_total, swap_free = last('node_memory_SwapTotal_bytes'), last('node_memory_SwapFree_bytes')
+    out = dict(mem_free_gib=num(ratio(free, GiB), 3), cached_gib=num(ratio(cached, GiB), 3),
+               swap_total_gib=num(ratio(swap_total, GiB), 3),
+               swap_used_gib=num((swap_total - swap_free) / GiB, 3) if finite(swap_total) and finite(swap_free) else None,
+               oom_kills=num(grew('node_vmstat_oom_kill'), 1),
+               container_oom_killed=num(last('spark_inference_container_oom_killed', 'max', 'max'), 1),
+               container_restarts=num(grew('spark_inference_container_restart_count'), 1))
+    return out if any(v is not None for v in out.values()) else None
 
 
 def _moe_from_source(source, moe_names, running, nominal_k, safe, node):
@@ -594,8 +1066,13 @@ def _moe_from_source(source, moe_names, running, nominal_k, safe, node):
     if running and any(v > 0 for v in running.values()):
         active = {t: v for t, v in active.items() if (running.get(t) or 0) > 0} or active
         distinct = {t: v for t, v in distinct.items() if (running.get(t) or 0) > 0} or distinct
+    load_name = next((n for n in moe_names if EXPERT_LOAD.search(n) and not n.endswith(('_bucket', '_sum', '_count'))), None)
+    load = expert_load_stats(safe(source.labeled, load_name, ('layer', 'expert'), load_name.endswith('_total'))) if load_name else None
+    if load:
+        load['metric'] = load_name
     return moe_summary(list(active.values()), list(distinct.values()), nominal_k, source.origin, used_a + used_d,
-                       reason=f'MoE metrics {", ".join(moe_names)} present on {node} but no active_k samples in window')
+                       reason=f'MoE metrics {", ".join(moe_names)} present on {node} but no active_k samples in window',
+                       expert_load=load)
 
 
 # ---------------------------------------------------------------- local telemetry records
@@ -608,6 +1085,11 @@ ALIASES = dict(
     active_k=('active_k', 'moe_active_k'),
     distinct=('distinct_experts', 'distinct_experts_per_step', 'moe_distinct_experts'),
     nominal_k=('nominal_k',),
+    rounds=('rounds', 'drafts', 'num_drafts', 'decode_rounds'),
+    positions=('accepted_per_pos', 'accepted_per_position'),
+    expert_counts=('expert_counts', 'expert_tokens', 'expert_load', 'moe_expert_counts'),
+    cached_tokens=('cached_tokens', 'prompt_tokens_cached', 'cached_prompt_tokens'),
+    output_tokens=('output_tokens', 'completion_tokens', 'generation_tokens'),
 )
 
 
@@ -665,19 +1147,38 @@ def local_summary(records, node='local', label=None, nominal_k=NOMINAL_K, breakd
                 host_ram=host_ram(breakdown=breakdown)))
     out['source'] = 'local_telemetry'
     requests, mtp, active, distinct, tpot = [], [], [], [], []
+    phased, positions, loads = [], {}, {}
     for r in records:
         if r.get('kind') == 'snapshot':
             continue
         prompt, ttft = _get(r, 'prompt_tokens'), _seconds(r, 'ttft', 'time_to_first_token')
         if finite(prompt) and finite(ttft):
             requests.append(dict(prompt_tokens=prompt, ttft_s=ttft))
+        prefill = _seconds(r, 'prefill', 'prefill_time')
+        if finite(prompt) and finite(prefill):
+            cached = _get(r, 'cached_tokens')
+            phased.append(dict(tokens=max(0, prompt - cached) if finite(cached) else prompt, prefill_s=prefill,
+                               decode_s=_seconds(r, 'decode', 'decode_time'), output_tokens=_get(r, 'output_tokens')))
         tp = _seconds(r, 'tpot', 'time_per_output_token')
         if finite(tp):
             tpot.append(tp)
         acc, dra = _get(r, 'accepted'), _get(r, 'drafted')
         if finite(acc) and finite(dra):
-            mtp.append(dict(running=_get(r, 'running'), accepted=acc, drafted=dra,
-                            generation=r.get('generation_tokens'), seconds=r.get('seconds')))
+            sample = dict(running=_get(r, 'running'), accepted=acc, drafted=dra,
+                          generation=r.get('generation_tokens'), seconds=r.get('seconds'), rounds=_get(r, 'rounds'))
+            step = _seconds(r, 'round', 'step_time')
+            if finite(step) and finite(sample['rounds']) and sample['rounds'] > 0:
+                sample.update(itl_seconds=step * sample['rounds'], itl_count=sample['rounds'])
+            mtp.append(sample)
+            per_pos = _get(r, 'positions')
+            for i, v in enumerate(per_pos if isinstance(per_pos, list) else ()):
+                if finite(v):
+                    positions[i] = positions.get(i, 0.0) + v
+        counts = _get(r, 'expert_counts')
+        layer = f"{r['layer']}/" if r.get('layer') is not None else ''
+        for key, v in (enumerate(counts) if isinstance(counts, list) else counts.items() if isinstance(counts, dict) else ()):
+            if finite(v):
+                loads[f'{layer}{key}'] = loads.get(f'{layer}{key}', 0.0) + v
         k = _get(r, 'active_k')
         if isinstance(k, list):
             active += [v for v in k if finite(v)]
@@ -692,17 +1193,24 @@ def local_summary(records, node='local', label=None, nominal_k=NOMINAL_K, breakd
         out['ttft'] = ttft_from_requests(requests)
     if tpot:
         out['tpot'] = dict(source='request_samples', overall=latency_stats(tpot))
+    if phased:
+        out['phases'] = phases_from_requests(phased)
     if mtp:
         out['mtp'] = mtp_summary(mtp, 'telemetry_samples', metric='local accepted / drafted')
+        out['speculative'] = speculative_summary(mtp, [dict(position=i, accepted=v) for i, v in sorted(positions.items())],
+                                                 'telemetry_samples')
+    load = expert_load_stats(loads)
     if active or distinct:
-        out['moe'] = moe_summary(active, distinct, nominal_k, 'telemetry_samples', ('local active_k', 'local distinct_experts'))
+        out['moe'] = moe_summary(active, distinct, nominal_k, 'telemetry_samples', ('local active_k', 'local distinct_experts'),
+                                 expert_load=load or out['moe'].get('expert_load'))
     elif not out['moe'].get('available'):
         out['moe'] = moe_summary([], nominal_k=nominal_k, source='local_telemetry',
                                  reason=f'MoE router metrics not exposed on {node} (no active_k / distinct_experts records'
-                                        + (' or moe_* snapshot metrics)' if snapshots else ')'))
+                                        + (' or moe_* snapshot metrics)' if snapshots else ')'),
+                                 expert_load=load or out['moe'].get('expert_load'))
     out['active'] = bool(out['active'] or requests or out['mtp'].get('available'))
     if not snapshots:
-        out['errors'] = [] if (requests or mtp or active) else ['No usable telemetry records']
+        out['errors'] = [] if (requests or mtp or active or phased or load) else ['No usable telemetry records']
     return out
 
 
@@ -725,14 +1233,18 @@ COMPARE_ROWS = (
        ('TPOT', 'p95', 'ms', ('tpot', 'overall', 'p95_ms'), 'lower'),
        ('Throughput', 'generation (window mean)', 'tok/s', ('throughput', 'generation_tok_s'), 'higher'),
        ('Throughput', 'generation (busy steps)', 'tok/s', ('throughput', 'busy_generation_tok_s'), 'higher'),
+       ('Throughput', 'prefill (computed tokens)', 'tok/s', ('phases', 'prefill', 'overall', 'tok_s'), 'higher'),
+       ('TPOT', 'decode round', 'ms', ('phases', 'decode', 'round_ms'), 'lower'),
        ('MTP', 'acceptance overall', '%', ('mtp', 'overall', 'acceptance_pct'), 'higher')]
     + [('MTP', f'acceptance {c}', '%', ('mtp', 'buckets', c, 'acceptance_pct'), 'higher') for c in CONCURRENCY]
     + [('MTP', 'bucket spread', 'pp', ('mtp', 'spread_pp'), 'lower'),
+       ('MTP', 'tokens per round', 'tok', ('speculative', 'tokens_per_round'), 'higher'),
        ('MoE router', 'active_k mean', 'experts', ('moe', 'active_k', 'mean'), None),
        ('MoE router', 'pruning rate', '%', ('moe', 'pruning_rate_pct'), None),
        ('MoE router', 'distinct experts / step', 'experts', ('moe', 'distinct_experts_per_step', 'mean'), None),
        ('KV cache', 'usage mean', '%', ('kv_cache', 'mean_pct'), None),
        ('KV cache', 'usage max', '%', ('kv_cache', 'max_pct'), None),
+       ('KV cache', 'prefix hit rate', '%', ('cache', 'prefix', 'hit_rate_pct'), 'higher'),
        ('Host RAM', 'MemAvailable', 'GiB', ('host_ram', 'mem_available_gib'), 'higher'),
        ('Host RAM', 'MemTotal', 'GiB', ('host_ram', 'mem_total_gib'), None),
        ('Host RAM', 'used', 'GiB', ('host_ram', 'used_gib'), 'lower')])

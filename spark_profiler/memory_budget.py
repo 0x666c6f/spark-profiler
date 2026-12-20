@@ -34,3 +34,27 @@ def ram_breakdown(memory):
         out['kv_basis'] = 'used_estimate' if kv is not None else 'reservation'
     out['label'] = memory.get('label')
     return out if any(isinstance(out.get(k),(int,float)) for k in ('weights_gib','kv_gib','scratch_gib')) else None
+
+
+GiB = 2**30
+TIGHT_GIB = 20          # below this MemAvailable a long prefill or a reload risks the OOM killer
+OPPORTUNITY_GIB = 40    # above this the idle RAM is worth converting into KV capacity or concurrency
+RESERVE_GIB = 16        # kept free for prefill scratch, page cache and the cold-load transient
+
+
+def kv_headroom(total_gib,headroom_gib,pool_gib=None,bytes_per_token=None,reserve_gib=None):
+    """Idle host RAM expressed as KV-cache capacity. Unified memory: every GiB serves weights, KV or scratch."""
+    number = lambda v: isinstance(v,(int,float)) and not isinstance(v,bool)
+    if not number(headroom_gib):
+        return None
+    reserve = reserve_gib if number(reserve_gib) else max(RESERVE_GIB,.15*total_gib if number(total_gib) else 0)
+    convertible = max(0.0,headroom_gib-reserve)
+    out = dict(headroom_gib=round(headroom_gib,3),reserve_gib=round(reserve,3),convertible_gib=round(convertible,3),
+               state='tight' if headroom_gib<TIGHT_GIB else 'opportunity' if headroom_gib>=OPPORTUNITY_GIB else 'balanced',
+               pool_gib=None,proposed_pool_gib=None,growth_x=None,bytes_per_token=None,extra_tokens=None)
+    if number(pool_gib) and pool_gib>0:
+        out.update(pool_gib=round(pool_gib,3),proposed_pool_gib=round(pool_gib+convertible,3),
+                   growth_x=round((pool_gib+convertible)/pool_gib,2))
+    if number(bytes_per_token) and bytes_per_token>0:
+        out.update(bytes_per_token=round(bytes_per_token,1),extra_tokens=int(convertible*GiB/bytes_per_token))
+    return out

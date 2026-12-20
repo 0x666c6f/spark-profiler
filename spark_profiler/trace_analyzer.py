@@ -47,8 +47,19 @@ def sweep(intervals):
                 pairs=[dict(first=a,second=b,ms=v/1e6) for (a,b),v in pairs.most_common()])
 
 
+DEQUANT = re.compile(r'(?<![a-z])f?wht(?![a-z])|hadamard|dequant|ldlq|(?<![a-z0-9])w25')
+GRAPH_API = re.compile(r'GraphLaunch')
+LAUNCH_API = re.compile(r'LaunchKernel')
+SYNC_API = re.compile(r'StreamSynchronize|DeviceSynchronize|EventSynchronize|CtxSynchronize|MemcpyDtoH')
+ALLOC_API = re.compile(r'cudaMalloc|cudaFree|cuMem|cudaHostAlloc|caching_allocator')
+SMALL_KERNEL_US = 10
+
+
 def bucket(name, group):
     n = re.sub(r'\(unsigned int\)(\d+)',r'\1u',name.lower())
+    if DEQUANT.search(n):
+        # Sub-4-bit weight decode (WHT64 / LDLQ / codebook unpack) is tracked apart from the GEMM it feeds.
+        return 'MoE / dequant' if group in ('MoE','Other') or 'moe' in n or 'expert' in n else group+' / dequant'
     if 'humming<' in n and re.search(r'Shape<0u, (4096u, 768u|768u, 4096u)>',n,re.I):
         return 'MoE / expert GEMM'
     if 'wide_read' in n:
@@ -146,11 +157,64 @@ def bandwidth(rows, traffic):
                              'compute-bound' if size else 'unknown')
 
 
+def launch_report(gpu, api, launch_names):
+    """CUDA graph coverage and launch overhead. ``api`` rows are (start_ns, end_ns, name) host API calls."""
+    stats = {key:[0,0] for key in ('graph','launch','sync','alloc')}
+    graph_starts = []
+    for a,b,n in api:
+        for key,pattern in (('graph',GRAPH_API),('launch',LAUNCH_API),('sync',SYNC_API),('alloc',ALLOC_API)):
+            if pattern.search(n):
+                stats[key][0] += 1
+                stats[key][1] += b-a
+                if key=='graph':
+                    graph_starts.append(a)
+                break
+    graph = eager = unlinked = 0
+    first, last = (min(graph_starts),max(graph_starts)) if graph_starts else (None,None)
+    breaks, loose = Counter(), Counter()
+    durations = sorted(b-a for a,b,_,_,_ in gpu)
+    for a,b,n,_,corr in gpu:
+        api_name = launch_names.get(corr)
+        if api_name is None:
+            unlinked += 1
+        elif GRAPH_API.search(api_name):
+            graph += 1
+        else:
+            eager += 1
+            loose[n.split('(')[0][:120]] += 1
+            # Individually launched kernels between graph replays mark uncaptured regions.
+            if first is not None and first<=a<=last:
+                breaks[n.split('(')[0][:120]] += 1
+    small = [d for d in durations if d<SMALL_KERNEL_US*1000]
+    linked = graph+eager
+    ms = lambda key: stats[key][1]/1e6
+    return dict(kernel_events=len(gpu),graph_launches=stats['graph'][0],graph_launch_ms=ms('graph'),
+                kernel_launches=stats['launch'][0],launch_api_ms=ms('launch'),
+                mean_launch_us=stats['launch'][1]/stats['launch'][0]/1000 if stats['launch'][0] else None,
+                graph_kernels=graph,eager_kernels=eager,unlinked_kernels=unlinked,
+                graph_coverage_pct=100*graph/linked if linked else None,
+                kernels_per_graph_launch=graph/stats['graph'][0] if stats['graph'][0] else None,
+                eager_inside_graph_span=sum(breaks.values()),
+                top_uncaptured=[dict(name=n,count=c) for n,c in breaks.most_common(8)],
+                top_eager=[dict(name=n,count=c) for n,c in loose.most_common(8)],
+                sync_calls=stats['sync'][0],sync_ms=ms('sync'),alloc_calls=stats['alloc'][0],alloc_ms=ms('alloc'),
+                small_kernels=dict(threshold_us=SMALL_KERNEL_US,count=len(small),
+                                   pct=100*len(small)/len(durations) if durations else None,summed_ms=sum(small)/1e6),
+                kernel_us=dict(p50=durations[len(durations)//2]/1000,mean=sum(durations)/len(durations)/1000) if durations else None,
+                note='Graph coverage counts kernels whose correlation id resolves to a cudaGraphLaunch call. '
+                     'Launch API time is host time inside cudaLaunchKernel / cuLaunchKernel and can include first-use JIT.')
+
+
 def read_events(path):
     """Support Kineto JSON and standard Nsight Systems CUPTI SQLite exports."""
     path = Path(path)
     if path.suffix not in ('.sqlite', '.db'):
-        yield from json.loads(path.read_text(),parse_float=Decimal)['traceEvents']
+        data = json.loads(path.read_text(),parse_float=Decimal)
+        if isinstance(data,dict):
+            data = data.get('traceEvents')
+        if not isinstance(data,list):
+            raise ValueError(f'{path.name}: no traceEvents array')
+        yield from data
         return
     with closing(sqlite3.connect(path.resolve().as_uri()+'?mode=ro', uri=True)) as db:
         tables = {r[0] for r in db.execute("SELECT name FROM sqlite_master WHERE type='table'")}
@@ -174,6 +238,8 @@ def estimate_bytes(label, name, m, params):
     d = params['dim']
     moe = params['moe']
     routed = m*moe['num_experts_per_tok']
+    # Nsight demangles template integers as "(unsigned int)4096"; Kineto prints "4096u". bucket() accepts both.
+    name = re.sub(r'\(unsigned int\)(\d+)',r'\1u',name)
     shape = re.search(r'Shape<0u, (\d+)u, (\d+)u>',name)
     if shape:
         if label=='LM head / Q2 / MTP':
@@ -211,23 +277,29 @@ def analyze(path, profile, kernels, params, token_count=None):
     events = read_events(path)
     sections, gpu, cpu = [], [], []
     launches, scopes = {}, []
+    launch_names, api = {}, []
     grids, counts = Counter(), Counter()
     for e in events:
-        if e.get('ph')!='X' or e.get('dur',0)<=0:
+        if not isinstance(e,dict) or e.get('ph')!='X' or (e.get('dur') or 0)<=0 or e.get('ts') is None or not e.get('name'):
             continue
         a = int(e['ts']*1000)
         b = a+int(e['dur']*1000)
         n,c = e['name'],e.get('cat')
         tid = (e.get('pid'),e.get('tid'))
-        correlation = e.get('args',{}).get('correlation')
-        if c in ('cuda_runtime','cuda_driver') and correlation is not None:
-            launches[correlation] = (a,tid)
+        correlation = (e.get('args') or {}).get('correlation')
+        if c in ('cuda_runtime','cuda_driver'):
+            api.append((a,b,n))
+            if correlation is not None:
+                launches[correlation] = (a,tid)
+                # A graph replay wins over nested per-kernel driver calls that share its correlation id.
+                if not GRAPH_API.search(launch_names.get(correlation,'')):
+                    launch_names[correlation] = n
         if c=='user_annotation' and n.startswith('section:'):
             scopes.append((a,b,n[8:],tid))
         if c=='gpu_user_annotation':
             sections.append((a,b,n.removeprefix('section:'),tid))
         elif c=='kernel':
-            grid = e.get("args", {}).get("grid")
+            grid = (e.get("args") or {}).get("grid")
             if grid and ("process_input_kernel" in n or "_clamped_relu2" in n):
                 grids[n.split("(")[0] + " " + str(grid)] += 1
             gpu.append((a,b,n,tid,correlation))
@@ -236,6 +308,8 @@ def analyze(path, profile, kernels, params, token_count=None):
     hints = defaultdict(set)
     for group,name,ns in kernels:
         hints[name].add(group)
+    if not gpu:
+        raise ValueError('No kernel events in trace (expected cat="kernel" complete events with ts and dur)')
     raw = sweep((a,b,n) for a,b,n,_,_ in gpu)
     grouped = []
     traffic, by_name = Counter(), Counter()
@@ -277,7 +351,7 @@ def analyze(path, profile, kernels, params, token_count=None):
                kernels_delta_ns=sum(b-a for a,b,_,_,_ in gpu)-sum(r[2] for r in kernels) if kernels else None,
                buckets=modules['rows'],bucket_pairs=modules['pairs'],idle_ms=idle,
                busy_pct=100*raw['gpu_wall_ms']/(idle+raw['gpu_wall_ms']),
-               cpu=cpu_report(cpu,gaps),section_ns=groups,
+               cpu=cpu_report(cpu,gaps),section_ns=groups,launch=launch_report(gpu,api,launch_names),
                reconciliation_ns=sum(b-a for a,b,_,_,_ in gpu)-profile['total_ns'] if 'total_ns' in profile else None,
                traffic_note='Estimated BF16 activation reads/writes for recognized shapes, full batch per launch, top-k expansion for routed ops. Partial coverage, excludes weights except single INT4 head scan. MQA counts query and output only. Wall denominator is removable time. Tags heuristic, not hardware counters.')
     return raw

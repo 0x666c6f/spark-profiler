@@ -29,4 +29,5 @@ lengths=[len(r.prompt_token_ids) for r in results]
 print(lengths,len(batch),[x.shape for x in batch[0]])
 assert len(batch)==28 and all(len(x)==sum(lengths) for x,i,w in batch)
 torch.save(batch,'activations.pt')
-open('calibration.json','w').write(json.dumps(dict(prompts=prompts,lengths=lengths)))
+with open('calibration.json','w') as stream:
+    stream.write(json.dumps(dict(prompts=prompts,lengths=lengths)))

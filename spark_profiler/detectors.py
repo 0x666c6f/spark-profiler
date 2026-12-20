@@ -34,8 +34,10 @@ def detect(report, target=None):
     formats = w['formats']
     fp3 = 'FloatingPointType<3u, 0u, 2u>' in names
     int4 = 'IntegerType<false, 4u>' in names
-    packed = 'fp3-H64' in formats and 'INT4' in formats
-    confirmed = int4 and (fp3 or s.get('fp3'))
+    w25 = bool(re.search(r'wht|w25|ldlq', names, re.I))
+    low_bit = next((f for f in ('fp3-H64', 'W25-WHT64') if f in formats), None)
+    packed = bool(low_bit) and 'INT4' in formats
+    confirmed = int4 and (fp3 or w25 or s.get('fp3'))
     saved = w['on_disk_bytes'] - target['runtime_bytes']
     speedup = target['ceiling'] / w['ceiling']
     add('weight_bw_waste', 'Weights', 'Weight bandwidth', FOUND if not packed else DONE if confirmed else INFO, 'high',
@@ -46,7 +48,7 @@ def detect(report, target=None):
              ceiling_tok_s=w['ceiling'], production_ceiling_tok_s=target['ceiling'],
              trace_fp3=fp3,
              trace_int4=int4, startup_fp3_markers=len(s.get('fp3', []))),
-        'Modeled fp3 experts and INT4 projections.' if packed else 'Higher precision weights increase decode traffic.',
+        f"Modeled {'W25' if low_bit == 'W25-WHT64' else 'fp3'} experts and INT4 projections." if packed else 'Higher precision weights increase decode traffic.',
         f'{saved/1e9:.6f} GB below checkpoint' if packed else f'{speedup:.3f}× production ceiling vs stock',
         'Validate quantization quality. The 273 GB/s estimate includes routing and head settings.')
 

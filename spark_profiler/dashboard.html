@@ -21,11 +21,17 @@ output{display:block;font:16px monospace;margin:14px 0}p{color:#a7bbd7}pre{white
 .ab .grid article{padding:10px}.ab b{font-size:20px}.na{color:#6f84a3;font-style:italic}.src{font:11px monospace;color:#8ea3c0}
 .deltas{max-height:none}.deltas td:nth-child(2){text-align:left}
 .better{background:#173d36;color:#67ebc6}.worse{background:#432a26;color:#ffad90}.tie{color:#a7bbd7}
+.ranked{grid-template-columns:repeat(auto-fit,minmax(min(100%,600px),1fr))}.findings details{max-width:none}.ranked ol{margin:8px 0;padding-left:22px;color:#e4edf9}.ranked li{margin:4px 0}
+.rank{display:inline-block;min-width:38px;text-align:center;border-radius:8px;background:#67ebc6;color:#091929;font:700 15px monospace;padding:3px 8px;margin-right:6px}
+.INFO{color:#909dfa}.UNAVAILABLE{color:#6f84a3}.muted{opacity:.72}.muted .rank{background:#33455f;color:#cbd9ed}
+.tag{font:700 11px monospace;letter-spacing:1px}.tag.MEASURED{background:#173d36;color:#67ebc6}.tag.ESTIMATE{background:#43361d;color:#ffc579}
+.ranked h4{margin:14px 0 4px;color:#8ea3c0;font:600 12px monospace;letter-spacing:1px;text-transform:uppercase}.kv td{padding:5px 10px}.kv td:first-child{color:#8ea3c0}
+.ranked .scroll{max-height:340px}.ranked .bar{grid-template-columns:minmax(120px,34%) 1fr 110px;margin:4px 0;font-size:12px}
 </style>
 <header>SPARK PROFILER &nbsp; / &nbsp; GB10 · SM121</header>
 <h1>Inference analysis</h1><nav></nav><main></main>
 <script>
-const {live,prefill,detectors:findings,trace:t,weights:w,startup:s,memory:m,monitoring:mon}=__REPORT__, c=t&&t.cpu, lab=w&&w.comparison;
+const {live,prefill,detectors:findings,trace:t,weights:w,startup:s,memory:m,monitoring:mon,optimizations:opt}=__REPORT__, c=t&&t.cpu, lab=w&&w.comparison;
 const main=document.querySelector('main'),nav=document.querySelector('nav');
 const fmt=x=>typeof x==='number'?Number(x.toFixed(6)).toLocaleString('en-US',{maximumFractionDigits:6}):x??'—';
 const esc=x=>String(x).replaceAll('&','&amp;').replaceAll('<','&lt;').replaceAll('>','&gt;');
@@ -101,6 +107,71 @@ function telemetry(){
   add('<div class=ab>'+nodes.map(n=>'<article><h3>'+esc(n.label)+' · '+esc(n.node)+'</h3>'+panel(n)+'</article>').join('')+'</div>')
  }
 }
+const tag=x=>{const hit=/^\[(MEASURED|ESTIMATE)\]\s*([^]*)$/.exec(x||'');return hit?'<span class="pill tag '+hit[1]+'">'+hit[1]+'</span> '+esc(hit[2]):esc(x||'')};
+const palette=['#67ebc6','#909dfa','#ffc579','#ff8fa3','#7fb7ff','#c9a4ff','#9be07f','#557391','#d7e36f','#8ea3c0'];
+const plain=x=>x!=null&&typeof x==='object'&&!Array.isArray(x);
+function evidence(o){
+ if(o==null)return '';
+ if(Array.isArray(o))return !o.length?'<p class=na>none</p>':o.every(plain)?mini(o):'<p class=src>'+o.map(x=>cell(x)).join(' · ')+'</p>';
+ if(!plain(o))return '<p class=src>'+cell(o)+'</p>';
+ const rows=Object.entries(o),flat=rows.filter(([,v])=>v==null||typeof v!=='object'),deep=rows.filter(([,v])=>v!=null&&typeof v==='object');
+ return (flat.length?'<table class=kv><tbody>'+flat.map(([k,v])=>'<tr><td>'+esc(k.replaceAll('_',' '))+'</td><td>'+cell(v)+'</td></tr>').join('')+'</tbody></table>':'')
+  +deep.map(([k,v])=>'<h4>'+esc(k.replaceAll('_',' '))+'</h4>'+evidence(v)).join('')
+}
+function shares(rows){
+ const total=rows.reduce((a,r)=>a+r.bytes,0)||1;
+ return '<div class=stack>'+rows.map((r,i)=>'<div title="'+esc(r.label)+'" style="background:'+palette[i%palette.length]+';width:'+100*r.bytes/total+'%"></div>').join('')+'</div><p class=src>'
+  +rows.map((r,i)=>'<span style="color:'+palette[i%palette.length]+'">■</span> '+esc(r.label)+' '+fmt(+(r.bytes/1e6).toFixed(1))+' MB · '+fmt(+(100*r.bytes/total).toFixed(1))+'%').join(' &nbsp; ')+'</p>'
+}
+// Compact chart per detector family, drawn from the structured evidence.
+function visual(e){
+ if(!plain(e))return '';
+ let h='';
+ if(Array.isArray(e.groups)&&e.groups.length)h+='<h4>Bytes per decode step · '+fmt(+(e.bytes_per_step/1e6).toFixed(1))+' MB · ceiling '+fmt(+(e.step_ceiling_per_s||0).toFixed(1))+' steps/s at '+fmt(e.bandwidth_gbs)+' GB/s</h4>'+shares(e.groups);
+ if(Array.isArray(e.next_savings)&&e.next_savings.length)h+='<h4>Next savings · MB per step</h4>'+barRows(e.next_savings.slice(0,6).map(r=>[r.label+' · '+r.format+' → '+r.to_format,+(r.bytes_saved/1e6).toFixed(1)]));
+ const regimes=[].concat(plain(e.decode)&&e.decode.bandwidth_utilization_pct!=null?[['decode · '+e.decode.regime,e.decode.bandwidth_utilization_pct]]:[],
+  (dig(e,'prefill','segments')||[]).filter(r=>r.bandwidth_utilization_pct!=null).map(r=>['prefill '+r.segment+' · '+r.regime,r.bandwidth_utilization_pct]));
+ if(regimes.length)h+='<h4>Weight bandwidth share of measured time</h4>'+barRows(regimes.map(([k,v])=>[k,+v.toFixed(1)]),' %');
+ if(Array.isArray(dig(e,'modeled','sensitivity')))h+='<h4>Crossover tokens per pass by dequant overhead</h4>'+barRows(e.modeled.sensitivity.map(r=>['overhead ×'+r.dequant_overhead,r.crossover_tokens==null?null:Math.round(r.crossover_tokens)]),' tok');
+ if(Array.isArray(dig(e,'measured_ab','points')))h+='<h4>A advantage by regime</h4>'+mini(e.measured_ab.points);
+ if(Array.isArray(e.speedup_by_k))h+='<h4>Modeled speedup by draft depth</h4>'+barRows(e.speedup_by_k.map(r=>['MTP='+r.k+(r.k===e.current_k?' · current':r.projected?' · projected':''),+r.speedup.toFixed(3)]),' ×');
+ if(Array.isArray(e.decomposition)&&e.decomposition.length)h+='<h4>Per-stream change vs reference bucket</h4>'+barRows(e.decomposition.flatMap(r=>[[r.bucket+' · step time',r.step_time_ratio],[r.bucket+' · tokens per round',r.acceptance_ratio]]),' ×');
+ if(plain(e.launch))h+='<h4>Kernel launches</h4>'+barRows([['Replayed from CUDA graphs',e.launch.graph_kernels],['Launched eagerly',e.launch.eager_kernels],['Unlinked',e.launch.unlinked_kernels]])
+  +(plain(e.gaps)?'<h4>GPU idle by cause · ms</h4>'+barRows(Object.entries(e.gaps).map(([k,v])=>[k.replaceAll('_',' '),+(v||0).toFixed(3)])):'');
+ if(plain(e.headroom))h+='<h4>Host RAM headroom · GiB</h4>'+barRows([['MemAvailable minimum',e.headroom.headroom_gib],['Reserve kept free',e.headroom.reserve_gib],['Convertible',e.headroom.convertible_gib],['KV pool now',e.headroom.pool_gib],['KV pool proposed',e.headroom.proposed_pool_gib]].filter(r=>r[1]!=null));
+ if(Array.isArray(dig(e,'load','hot')))h+='<h4>Hottest experts · share of routed tokens</h4>'+barRows(e.load.hot.map(r=>['expert '+r.expert+' · ×'+fmt(r.x_uniform)+' uniform',r.share_pct]),' %');
+ if(plain(e.active_k)&&e.nominal_k!=null)h+='<h4>Router top-k</h4>'+barRows([['active_k mean',e.active_k.mean],['active_k p95',e.active_k.p95],['nominal_k',e.nominal_k]].filter(r=>r[1]!=null));
+ return h
+}
+function ranked(filter='ALL'){
+ main.replaceChildren();
+ const sides=[opt].concat(opt.peer?[opt.peer]:[]),hw=opt.hardware||{};
+ title('Ranked optimizations · '+(hw.name||'GB10')+' · '+fmt(hw.bandwidth_gbs)+' GB/s unified memory');
+ add('<p>Ranked by return on investment: '+esc(dig(opt,'ranking','formula')||'')+'. <span class="pill tag MEASURED">MEASURED</span> impact is read from this capture or telemetry window. <span class="pill tag ESTIMATE">ESTIMATE</span> impact comes from the bandwidth and speculation models.'
+  +(opt.measured_only?' Measured-only view: '+(opt.dropped_estimates||[]).length+' model estimates were dropped.':'')+'</p>');
+ for(const state of ['ALL','DETECTED','MITIGATED','INFO','UNAVAILABLE']){
+   const count=sides.reduce((a,x)=>a+x.findings.filter(d=>state==='ALL'||d.status===state).length,0);
+   add('<button class="'+(filter===state?'on':'')+'">'+state+' · '+count+'</button>');
+   main.lastElementChild.onclick=()=>ranked(state);
+ }
+ for(const side of sides){
+  const n=side.summary,rows=side.findings.filter(d=>filter==='ALL'||d.status===filter),top=side.findings.filter(d=>d.status==='DETECTED');
+  title((side.node||'This report')+(side===opt?'':' · peer node'));
+  add(card({Detected:n.detected,'Measured impact':n.measured,'Estimated impact':n.estimated,Mitigated:n.mitigated,Info:n.info,Unavailable:n.unavailable}));
+  if(top.length&&(filter==='ALL'||filter==='DETECTED'))add('<p class=src>ROI score of the detected findings</p>'+barRows(top.map(d=>['#'+d.priority_rank+' '+d.title,d.roi_score])));
+  add('<div class="findings ranked"></div>');
+  const box=main.lastElementChild;
+  for(const d of rows)box.insertAdjacentHTML('beforeend',`<article class="${d.status==='DETECTED'?'':'muted'}">
+    <span class=rank>#${esc(d.priority_rank)}</span><strong class="${esc(d.status)}">${esc(d.status)}</strong>
+    <span class="pill ${esc(d.severity)}">severity ${esc(d.severity)}</span><span class=pill>confidence ${esc(d.confidence)}</span><span class=pill>effort ${esc(d.effort)}</span><span class=pill>ROI ${esc(fmt(d.roi_score))}</span>
+    <h2>${esc(d.title)}</h2><p class=src>${esc(d.category)} · ${esc(d.detector)} · ${esc(d.id)}${(d.sources||[]).length?' · from '+esc(d.sources.join(', ')):''}</p>
+    <strong>${tag(d.estimated_impact)}</strong><p>${esc(d.summary)}</p>
+    ${(d.recommendations||[]).length?'<ol>'+d.recommendations.map(r=>'<li>'+esc(r)+'</li>').join('')+'</ol>':''}
+    <p>${(d.flags||[]).map(f=>'<code class="pill">'+esc(f)+'</code>').join(' ')}</p>${visual(d.evidence)}
+    <details><summary>Evidence</summary>${evidence(d.evidence)}</details></article>`);
+  if(!rows.length)add('<p>No findings with this status.</p>');
+ }
+}
 function overview(){
  if(live){
   title('Live capture · HTTP requests and GPU windows');
@@ -146,7 +217,7 @@ function cpu(){
  title('Attributed gaps over 5 µs · ms');bars(Object.entries(c.cause_ms));
  title(c.gap_count+' gaps over 5 µs');table([c.percentiles_us]);
  const bins=[5,10,20,50,100,500,1000,Infinity];
- bars(bins.slice(1).map((b,i)=>[bins[i]+'–'+b+' µs',c.gap_us.filter(x=>x>bins[i]&&x<=b).length]));
+ bars(bins.slice(1).map((b,i)=>[(b===Infinity?'>'+bins[i]:bins[i]+'–'+b)+' µs',c.gap_us.filter(x=>x>bins[i]&&x<=b).length]));
  title('Worst gaps');table(c.worst);title('Host operations');table(c.ops);
  if(live)return;
  add('<p>In Perfetto UI choose Open trace file, select trace.json and inspect CPU threads alongside GPU streams at the listed timestamps. Gap causes reflect concurrent host activity.</p>')
@@ -164,7 +235,7 @@ function opportunities(filter='ALL'){
  for(const d of findings){
    if(filter!=='ALL' && d.status!==filter)continue;
    main.lastElementChild.insertAdjacentHTML('beforeend',`<article>
-    <strong class="${d.status}">${esc(d.status)}</strong> <span class="pill ${d.severity}">${esc(d.severity)}</span>
+    <strong class="${d.status}">${esc(d.status)}</strong> <span class="pill ${d.severity}">${esc(d.severity)}</span>${d.priority_rank?' <span class=pill>rank #'+esc(d.priority_rank)+' · ROI '+esc(fmt(d.roi_score))+' · confidence '+esc(d.confidence)+'</span>':''}
     <h2>${esc(d.title)}</h2><strong>${esc(d.estimated_impact)}</strong>
     <p>${esc(d.summary)}</p>${esc(d.recommendation)}
     <p>${d.flags.map(f=>'<code class="pill">'+esc(f)+'</code>').join(' ')}</p>
@@ -213,8 +284,12 @@ function cold(){
  title('Cold load waterfall · seconds');if(!s.phases)return add('No log supplied');
  bars(s.phases.map(r=>[r.name,r.seconds,null,r.offset_s]));table(s.phases);title('FP3 markers');add('<p>'+esc(s.note)+'</p>');table(s.fp3)
 }
-;(t?[["Overview",overview],["Optimization Detectors",opportunities],['PDL & kernels',kernels],['CPU & gaps',cpu],[live?'Protection Lab':'Weight map',weights],['Unified memory',memory],['Cold load',cold]]:[])
- .concat(mon?[[mon.ab?'Spark A / B':'Serving telemetry',telemetry]]:[]).forEach(([x,fn])=>{
+// The trace tabs need a full analyze report. An optimize scan may carry a trace without the startup or memory sections.
+const full=!!(t&&c&&w&&w.layers&&lab&&m&&m.cached!=null&&s);
+const serving=mon&&(mon.ab||mon.node)?[[mon.ab?'Spark A / B':'Serving telemetry',telemetry]]:[],compareOnly=!full&&mon&&mon.ab;
+;(full?[["Overview",overview]]:[]).concat(compareOnly?serving:[],opt?[['Ranked optimizations',ranked]]:[],
+ full?(findings.length?[["Optimization Detectors",opportunities]]:[]).concat([['PDL & kernels',kernels],['CPU & gaps',cpu],[live?'Protection Lab':'Weight map',weights],['Unified memory',memory],['Cold load',cold]]):[],
+ compareOnly?[]:serving).forEach(([x,fn])=>{
  const b=document.createElement('button');nav.append(b);b.textContent=x;b.onclick=()=>{for(const child of nav.children)child.className='';b.className='on';main.replaceChildren();fn()}})
-nav.firstChild.click()
+if(nav.firstChild)nav.firstChild.click();else add('<p>No analysis sections in this report.</p>')
 </script>
