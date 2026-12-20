@@ -16,11 +16,16 @@ i{display:block;background:#67ebc6;height:9px;margin:3px 0;border-radius:3px}
 .stack{display:flex;height:25px;border-radius:6px;overflow:hidden}input{accent-color:#67ebc6}input[type=range]{width:50%}
 output{display:block;font:16px monospace;margin:14px 0}p{color:#a7bbd7}pre{white-space:pre-wrap}
 .findings{display:grid;grid-template-columns:repeat(auto-fit,minmax(min(100%,410px),1fr));gap:16px;margin-top:20px}.findings article{min-width:0;overflow-wrap:anywhere}.findings h2{margin:12px 0 4px}.pill{display:inline-block;border-radius:20px;background:#24344a;padding:3px 9px;margin:2px}.high,.DETECTED{color:#ffad90}.MITIGATED,summary{color:#67ebc6}summary{cursor:pointer}
+.ab{display:grid;grid-template-columns:repeat(auto-fit,minmax(min(100%,520px),1fr));gap:16px}.ab>article{min-width:0}
+.ab h3{margin:0 0 6px;color:#67ebc6;font:600 13px monospace;letter-spacing:1px}.ab .grid{grid-template-columns:repeat(auto-fit,minmax(150px,1fr))}
+.ab .grid article{padding:10px}.ab b{font-size:20px}.na{color:#6f84a3;font-style:italic}.src{font:11px monospace;color:#8ea3c0}
+.deltas{max-height:none}.deltas td:nth-child(2){text-align:left}
+.better{background:#173d36;color:#67ebc6}.worse{background:#432a26;color:#ffad90}.tie{color:#a7bbd7}
 </style>
 <header>SPARK PROFILER &nbsp; / &nbsp; GB10 · SM121</header>
 <h1>Inference analysis</h1><nav></nav><main></main>
 <script>
-const {live,prefill,detectors:findings,trace:t,weights:w,startup:s,memory:m}=__REPORT__, c=t.cpu, lab=w.comparison;
+const {live,prefill,detectors:findings,trace:t,weights:w,startup:s,memory:m,monitoring:mon}=__REPORT__, c=t&&t.cpu, lab=w&&w.comparison;
 const main=document.querySelector('main'),nav=document.querySelector('nav');
 const fmt=x=>typeof x==='number'?Number(x.toFixed(6)).toLocaleString('en-US',{maximumFractionDigits:6}):x??'—';
 const esc=x=>String(x).replaceAll('&','&amp;').replaceAll('<','&lt;').replaceAll('>','&gt;');
@@ -43,6 +48,58 @@ function entries(obj){return Object.entries(obj).map(([name,value])=>({name,...v
 function bars(rows,target=main){
  const max=Math.max(...rows.map(r=>r[1]+(r[3]||0)),.000001);
  for(const [name,v,u,off=0] of rows)target.insertAdjacentHTML('beforeend','<div class=bar><span>'+cell(name)+'</span><div><i style="margin-left:'+100*off/max+'%;width:'+100*v/max+'%"></i>'+(u==null?'':'<i style="background:#909dfa;width:'+100*u/max+'%"></i>')+'</div><span>'+fmt(+v.toFixed(3))+(u==null?'':' / '+fmt(+u.toFixed(3)))+'</span></div>')
+}
+const card=o=>'<div class=grid>'+Object.entries(o).map(([k,v])=>'<article>'+esc(k)+'<b>'+esc(fmt(v))+'</b></article>').join('')+'</div>';
+const dig=(o,...k)=>k.reduce((x,y)=>x==null?null:x[y],o);
+function barRows(rows,unit=''){
+ const max=Math.max(...rows.map(r=>Math.max(r[1]||0,r[2]||0)),.000001);
+ return rows.map(([name,v,u])=>'<div class=bar><span>'+esc(name)+'</span><div>'+(v==null?'':'<i style="width:'+100*v/max+'%"></i>')+(u==null?'':'<i style="background:#909dfa;width:'+100*u/max+'%"></i>')+'</div><span>'+esc(fmt(v))+(u==null?'':' / '+esc(fmt(u)))+unit+'</span></div>').join('')
+}
+function mini(rows){
+ if(!rows.length)return '<p class=na>No data</p>';
+ const keys=[...new Set(rows.flatMap(Object.keys))];
+ return '<div class=scroll><table><thead><tr>'+keys.map(k=>'<th>'+esc(k.replaceAll('_',' '))+'</th>').join('')+'</tr></thead><tbody>'+rows.map(r=>'<tr>'+keys.map(k=>'<td>'+cell(r[k])+'</td>').join('')+'</tr>').join('')+'</tbody></table></div>'
+}
+const na=(why)=>'<p class=na>Not exposed on this node</p><p class=src>'+esc(why||'')+'</p>';
+const src=x=>'<span class="pill src">'+esc(x||'—')+'</span>';
+const panels={
+ 'MTP acceptance by concurrency':n=>{const x=n.mtp||{};if(!x.available)return na(x.reason);
+  return src(x.source)+card({'Overall · %':x.overall.acceptance_pct,'Drafted':x.overall.drafted,'Accepted':x.overall.accepted,'Spread · pp':x.spread_pp})
+   +barRows(Object.entries(x.buckets).map(([k,v])=>[k+' · n='+v.samples,v.acceptance_pct]),' %')
+   +mini(Object.entries(x.buckets).map(([bucket,v])=>({bucket,...v})))+'<p>'+esc(x.interpretation)+'</p>'
+   +(x.concurrency_basis?'<p class=src>Concurrency basis '+esc(JSON.stringify(x.concurrency_basis))+' · unbucketed '+esc(x.unbucketed)+'</p>':'')},
+ 'Adaptive MoE router':n=>{const x=n.moe||{};if(!x.available)return na(x.reason);
+  const d=x.distinct_experts_per_step||{};
+  return src(x.source)+card({'active_k mean':x.active_k.mean,'active_k p95':x.active_k.p95,'min / max':fmt(x.active_k.min)+' / '+fmt(x.active_k.max),'nominal_k':x.nominal_k,'Pruning · %':x.pruning_rate_pct,'Distinct experts · mean':d.mean,'Distinct · max':d.max})
+   +barRows([['active_k mean',x.active_k.mean],['nominal_k',x.nominal_k]])+'<p class=src>'+x.steps+' steps · '+esc((x.metrics||[]).join(', '))+'</p>'},
+ 'TTFT by prompt length · host RAM':n=>{const x=n.ttft,r=n.host_ram||{},b=r.breakdown;
+  let h=x?src(x.source)+card({'p50 · ms':x.overall.p50_ms,'p95 · ms':x.overall.p95_ms,'mean · ms':x.overall.mean_ms,'requests':x.overall.count})
+   +'<p class=src><span style="color:#67ebc6">p50</span> / <span style="color:#909dfa">p95</span> ms</p>'+barRows(Object.entries(x.segments).map(([k,v])=>[k+' · n='+fmt(v.count),v.p50_ms,v.p95_ms]))
+   +mini(Object.entries(x.segments).map(([segment,v])=>({segment,...v})))+'<p class=src>'+esc(x.note||'')+'</p>':na('No TTFT histogram or request samples');
+  h+='<h3>HOST RAM · GiB</h3>'+card({MemAvailable:r.mem_available_gib,MemTotal:r.mem_total_gib,Used:r.used_gib,'Min available':r.min_available_gib});
+  if(b&&r.mem_total_gib){const parts={Weights:b.weights_gib,KV:b.kv_gib,Scratch:b.scratch_gib,Other:b.other_gib,Available:r.mem_available_gib};
+   h+='<div class=stack>'+Object.values(parts).map((v,i)=>'<div title="'+Object.keys(parts)[i]+'" style="background:'+['#67ebc6','#909dfa','#ffc579','#557391','#243451'][i]+';width:'+100*(v||0)/r.mem_total_gib+'%"></div>').join('')+'</div>'
+    +'<p class=src>'+Object.entries(parts).map(([k,v],i)=>'<span style="color:'+['#67ebc6','#909dfa','#ffc579','#8ea3c0','#a7bbd7'][i]+'">■</span> '+k+' '+fmt(v)).join(' · ')+(b.kv_basis?' · KV '+esc(b.kv_basis):'')+'</p>'}
+  else h+='<p class=na>Weights / KV / scratch split unavailable (supply --memory-a/-b or run analyze)</p>';
+  return h},
+ 'Serving':n=>{const g=n.gpu||{},q=n.concurrency||{};
+  return card({'TPOT p50 · ms':dig(n,'tpot','overall','p50_ms'),'TPOT p95 · ms':dig(n,'tpot','overall','p95_ms'),'Gen · tok/s':dig(n,'throughput','generation_tok_s'),'Busy gen · tok/s':dig(n,'throughput','busy_generation_tok_s'),'KV mean · %':dig(n,'kv_cache','mean_pct'),'KV max · %':dig(n,'kv_cache','max_pct'),'Running max':dig(q,'running','max'),'Waiting max':dig(q,'waiting','max'),'GPU util mean · %':dig(g,'utilization_pct','mean'),'GPU power max · W':dig(g,'power_w','max')})
+   +((n.errors||[]).length?'<p class=src>'+n.errors.map(esc).join('<br>')+'</p>':'')}
+};
+function telemetry(){
+ const ab=mon.ab,nodes=ab?[ab.a,ab.b]:[mon.node];
+ if(ab){
+  title('Side-by-side · '+ab.a.label+' vs '+ab.b.label);
+  add(card({[ab.a.label]:ab.a.active?'active':'inactive',[ab.b.label]:ab.b.active?'active':'inactive',
+   'A better':ab.rows.filter(r=>r.better==='a').length,'B better':ab.rows.filter(r=>r.better==='b').length}));
+  add('<div class="scroll deltas"><table><thead><tr><th>Group</th><th>Metric</th><th>'+esc(ab.a.label)+'</th><th>'+esc(ab.b.label)+'</th><th>Δ (A vs B)</th></tr></thead><tbody>'
+   +ab.rows.map(r=>'<tr><td>'+esc(r.group)+'</td><td>'+esc(r.metric)+' · '+esc(r.unit)+'</td><td>'+cell(r.a)+'</td><td>'+cell(r.b)+'</td><td><span class="pill '+({a:'better',b:'worse',tie:'tie'}[r.better]||'')+'">'+esc(r.badge)+(r.better==='a'?' · A':r.better==='b'?' · B':'')+'</span></td></tr>').join('')+'</tbody></table></div>');
+  add('<p>'+esc(ab.notes.delta)+'</p>')
+ }
+ for(const [name,panel] of Object.entries(panels)){
+  title(name);
+  add('<div class=ab>'+nodes.map(n=>'<article><h3>'+esc(n.label)+' · '+esc(n.node)+'</h3>'+panel(n)+'</article>').join('')+'</div>')
+ }
 }
 function overview(){
  if(live){
@@ -156,7 +213,8 @@ function cold(){
  title('Cold load waterfall · seconds');if(!s.phases)return add('No log supplied');
  bars(s.phases.map(r=>[r.name,r.seconds,null,r.offset_s]));table(s.phases);title('FP3 markers');add('<p>'+esc(s.note)+'</p>');table(s.fp3)
 }
-;["Overview","Optimization Detectors",'PDL & kernels','CPU & gaps',live?'Protection Lab':'Weight map','Unified memory','Cold load'].forEach((x,i)=>{
- const b=document.createElement('button');nav.append(b);b.textContent=x;b.onclick=()=>{for(const child of nav.children)child.className='';b.className='on';main.replaceChildren();[overview,opportunities,kernels,cpu,weights,memory,cold][i]()}})
+;(t?[["Overview",overview],["Optimization Detectors",opportunities],['PDL & kernels',kernels],['CPU & gaps',cpu],[live?'Protection Lab':'Weight map',weights],['Unified memory',memory],['Cold load',cold]]:[])
+ .concat(mon?[[mon.ab?'Spark A / B':'Serving telemetry',telemetry]]:[]).forEach(([x,fn])=>{
+ const b=document.createElement('button');nav.append(b);b.textContent=x;b.onclick=()=>{for(const child of nav.children)child.className='';b.className='on';main.replaceChildren();fn()}})
 nav.firstChild.click()
 </script>

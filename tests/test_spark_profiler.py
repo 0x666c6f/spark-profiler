@@ -240,3 +240,49 @@ class DetectorTests(unittest.TestCase):
         statuses = {d['id']:d['status'] for d in detect(report)}
         self.assertEqual(statuses['layer_quant_sensitivity'],'DETECTED')
         self.assertEqual(statuses['unified_mem_cold_load'],'DETECTED')
+
+
+class MonitoringIntegrationTests(unittest.TestCase):
+    def test_analyze_with_telemetry_and_ab(self):
+        import contextlib
+        import io
+        import sqlite3
+        import sys
+        import tempfile
+        from unittest import mock
+        from spark_profiler import cli
+        from spark_profiler.monitoring import empty_summary
+        with tempfile.TemporaryDirectory(dir=ROOT) as folder:
+            d = Path(folder)
+            rows = ([dict(running=r, accepted=a, drafted=100) for r, a in [(1, 80), (4, 50), (8, 78)] * 3]
+                    + [dict(prompt_tokens=p, ttft_ms=t) for p, t in [(200, 40), (3000, 300), (12000, 1500)]]
+                    + [dict(active_k=6.5, distinct_experts=44)])
+            (d/'telemetry.jsonl').write_text('\n'.join(map(json.dumps, rows)))
+            (d/'b.json').write_text(json.dumps(empty_summary('spark-b', 'Spark B', 'offline')))
+            argv = ['spark-prof', 'analyze', '--model-dir', str(MODEL), '--trace', str(TRACE), '--out-dir', str(d/'out'),
+                    '--prefill-profile', str(SAMPLE/'prefill_profile.json'), '--telemetry', str(d/'telemetry.jsonl'),
+                    '--ab-compare', '--snapshot-b', str(d/'b.json'), '--label-a', 'Spark A']
+            with mock.patch.object(sys, 'argv', argv), contextlib.redirect_stdout(io.StringIO()):
+                cli.main()
+            report = json.loads((d/'out/report.json').read_text())
+            node = report['monitoring']['node']
+            self.assertEqual(node['label'], 'Spark A')
+            self.assertEqual(node['mtp']['lowest_bucket'], 'c4')
+            self.assertEqual(node['ttft']['segments']['>8K']['count'], 1)
+            self.assertTrue(node['moe']['available'])
+            ram = node['host_ram']
+            self.assertEqual(ram['source'], 'meminfo')
+            self.assertEqual(ram['breakdown']['kv_basis'], 'used_estimate')
+            self.assertGreater(ram['breakdown']['weights_gib'], 0)
+            self.assertEqual(report['monitoring']['ab']['b']['label'], 'Spark B')
+            ids = [x['id'] for x in report['detectors']]
+            self.assertEqual(ids[-2:], ['mtp_concurrency_variance', 'long_prefill_ram'])
+            html = (d/'out/report.html').read_text()
+            self.assertIn('Spark A / B', html)
+            self.assertIn('Optimization Detectors', html)
+            db = sqlite3.connect(d/'out/summary.sqlite')
+            try:
+                self.assertEqual(db.execute('select count(*) from mtp_buckets').fetchone()[0], 3)
+                self.assertGreater(db.execute('select count(*) from ab_deltas').fetchone()[0], 20)
+            finally:
+                db.close()

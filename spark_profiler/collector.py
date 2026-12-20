@@ -1,9 +1,12 @@
 """Opt-in live collection. Never invoked by analysis."""
+import json
 import os
 import subprocess
 import time
 from pathlib import Path
 from http.client import HTTPConnection
+
+from .monitoring import snapshot_record
 
 
 def capture(out,port,duration,mode,command):
@@ -32,9 +35,15 @@ def capture(out,port,duration,mode,command):
     try:
         until = time.monotonic()+duration
         while time.monotonic()<until:
-            prefix = out/str(time.time_ns())
-            prefix.with_suffix('.meminfo').write_bytes(Path('/proc/meminfo').read_bytes())
-            prefix.with_suffix('.metrics').write_bytes(request('metrics'))
+            ns = time.time_ns()
+            prefix = out/str(ns)
+            meminfo = Path('/proc/meminfo').read_bytes()
+            metrics = request('metrics')
+            prefix.with_suffix('.meminfo').write_bytes(meminfo)
+            prefix.with_suffix('.metrics').write_bytes(metrics)
+            # Compact serving telemetry for `analyze --telemetry` (MTP, MoE router, TTFT, RAM).
+            with (out/'telemetry.jsonl').open('a') as stream:
+                stream.write(json.dumps(snapshot_record(metrics.decode(errors='replace'),meminfo.decode(),ns/1e9))+'\n')
             time.sleep(min(1,max(0,until-time.monotonic())))
     finally:
         if mode=='vllm':

@@ -137,4 +137,31 @@ def detect(report, target=None):
         'Check available memory below 20 GB, startup over 30 s or repack window over 10 s.',
         f'{cold:g} s cold load' if cold is not None else 'Cold load unavailable',
         'Review KV commitment and cache packed weights. Marker intervals include other setup.')
+    node = (report.get('monitoring') or {}).get('node')
+    if node:
+        serving(node, add)
     return results
+
+
+def serving(node, add):
+    """Detectors over live serving telemetry. Emitted only when the report carries monitoring data."""
+    mtp = node.get('mtp') or {}
+    buckets = mtp.get('buckets') or {}
+    add('mtp_concurrency_variance','Decode','MTP acceptance by concurrency',
+        FOUND if mtp.get('variance_flag') else INFO,'medium','MTP_SLICE_ROWS',
+        dict(source=mtp.get('source'),overall=mtp.get('overall'),spread_pp=mtp.get('spread_pp'),
+             lowest_bucket=mtp.get('lowest_bucket'),buckets={k:v.get('acceptance_pct') for k,v in buckets.items()}),
+        mtp.get('interpretation') or mtp.get('reason','No MTP telemetry'),
+        f"{mtp['spread_pp']:.1f} pp spread across c1/c4/c8+" if mtp.get('spread_pp') is not None else 'Spread unavailable',
+        'Compare tok/s dips against bucket acceptance before attributing them to kernels.')
+    ttft, ram = node.get('ttft') or {}, node.get('host_ram') or {}
+    segs = ttft.get('segments') or {}
+    short, long = (segs.get('<1K') or {}).get('p95_ms'), (segs.get('>8K') or {}).get('p95_ms')
+    slow = short and long and long > 4*short
+    tight = (ram.get('min_available_gib') or ram.get('mem_available_gib') or 1e9) < 20
+    add('long_prefill_ram','System','Long-context prefill vs host RAM',
+        FOUND if slow or tight else INFO,'high' if tight else 'medium','',
+        dict(source=ttft.get('source'),segments=segs,host_ram=ram),
+        'Screen for >8K p95 TTFT above 4× the <1K p95, or less than 20 GiB MemAvailable.',
+        f'>8K p95 {long:.0f} ms vs <1K {short:.0f} ms' if short and long else 'Segmented TTFT unavailable',
+        'Weigh weight format bytes against KV and scratch headroom for long prompts.')
